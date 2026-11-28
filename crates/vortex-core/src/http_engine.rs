@@ -4,11 +4,11 @@ use anyhow::{Context, Result, anyhow};
 use futures::StreamExt;
 use md5::{Digest as Md5Digest, Md5};
 use parking_lot::Mutex;
-use reqwest::Client;
 use reqwest::header::{
     ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED, RANGE, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED, RANGE, RETRY_AFTER, USER_AGENT,
 };
+use reqwest::{Client, StatusCode};
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::fmt;
@@ -174,12 +174,36 @@ pub async fn probe_url(
         }
     }
 
-    // Fallback: GET with Range: bytes=0-0
-    let get_req = apply_custom_headers(client.get(url), headers).header(RANGE, "bytes=0-0");
-    let resp = get_req.send().await?;
-    if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err(anyhow!("HTTP {} ao analisar URL", resp.status()));
-    }
+    // Fallback: GET with Range: bytes=0-0 (with transient rate-limit / 503 retry)
+    let mut probe_attempt = 0usize;
+    let resp = loop {
+        let get_req = apply_custom_headers(client.get(url), headers).header(RANGE, "bytes=0-0");
+        match get_req.send().await {
+            Ok(r) if r.status().is_success() || r.status() == StatusCode::PARTIAL_CONTENT => {
+                break r;
+            }
+            Ok(r) => {
+                let status = r.status();
+                let retry_after = parse_retry_after_secs(r.headers());
+                probe_attempt += 1;
+                if is_transient_http_status(status) && probe_attempt < 4 {
+                    let delay = compute_retry_delay(Some(status), retry_after, probe_attempt, 0);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(anyhow!("HTTP {} ao analisar URL", status));
+            }
+            Err(e) => {
+                probe_attempt += 1;
+                if probe_attempt < 3 {
+                    let delay = compute_retry_delay(None, None, probe_attempt, 0);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(e.into());
+            }
+        }
+    };
 
     let final_url = resp.url().to_string();
     let raw_cd = resp
@@ -581,6 +605,10 @@ pub async fn run_http_download_with_options_and_resolver(
             || !current.segments.is_empty()
             || current.total_bytes.is_some())
             && part_file_path(&current.file_path).exists();
+        if !keep_own_part {
+            current.downloaded_bytes = 0;
+            current.segments.clear();
+        }
         if !keep_own_part || current.file_path.exists() {
             current.save_dir = target_dir.clone();
             current.file_path = resolve_destination(
@@ -611,7 +639,8 @@ pub async fn run_http_download_with_options_and_resolver(
         }
     } else {
         tokio::fs::create_dir_all(&current.save_dir).await?;
-        if !part_file_path(&current.file_path).exists() || current.file_path.exists() {
+        let has_own_part = part_file_path(&current.file_path).exists() && !current.file_path.exists();
+        if !has_own_part {
             current.file_path = resolve_destination(
                 current.id,
                 &current.save_dir,
@@ -621,6 +650,31 @@ pub async fn run_http_download_with_options_and_resolver(
             if let Some(name) = current.file_path.file_name().and_then(|n| n.to_str()) {
                 current.filename = name.to_string();
             }
+            if !part_file_path(&current.file_path).exists() {
+                current.downloaded_bytes = 0;
+                if let Some(total) = current.total_bytes {
+                    let conns = if current.supports_ranges {
+                        current.connections.max(1)
+                    } else {
+                        1
+                    };
+                    current.segments = build_initial_segments(total, conns);
+                } else {
+                    current.segments.clear();
+                }
+            }
+        }
+        if !current.segments.is_empty() {
+            for seg in &mut current.segments {
+                let len = seg.total_len();
+                if seg.downloaded >= len {
+                    seg.downloaded = len;
+                    seg.done = true;
+                } else {
+                    seg.done = false;
+                }
+            }
+            current.downloaded_bytes = current.segments.iter().map(|s| s.downloaded).sum();
         }
     }
 
@@ -744,6 +798,160 @@ pub async fn run_http_download_with_options_and_resolver(
     Ok(current)
 }
 
+const WORK_STEAL_MIN_REMAINING_BYTES: u64 = 1024 * 1024;
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+const MAX_TRANSIENT_BACKOFF_MS: u64 = 25_000;
+
+fn is_transient_http_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn is_rate_or_conn_limit_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::FORBIDDEN
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(secs.clamp(1, MAX_RETRY_AFTER_SECS))
+}
+
+fn compute_retry_delay(
+    status: Option<StatusCode>,
+    retry_after_secs: Option<u64>,
+    attempt: usize,
+    worker_idx: usize,
+) -> Duration {
+    let stagger_ms = (worker_idx as u64) * 200;
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_millis(secs.saturating_mul(1000).saturating_add(stagger_ms));
+    }
+    let exp = 1u64 << attempt.saturating_sub(1).min(4);
+    let base_ms = if status.is_some_and(is_rate_or_conn_limit_status) {
+        1500u64.saturating_mul(exp).min(MAX_TRANSIENT_BACKOFF_MS)
+    } else {
+        600u64.saturating_mul(attempt.max(1) as u64).min(MAX_TRANSIENT_BACKOFF_MS)
+    };
+    Duration::from_millis(base_ms.saturating_add(stagger_ms))
+}
+
+async fn sleep_or_cancel(cancel: &DownloadCancelHandle, duration: Duration) -> bool {
+    if cancel.is_stopped() {
+        return false;
+    }
+    if duration.is_zero() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => !cancel.is_stopped(),
+        _ = cancel.notify.notified() => false,
+    }
+}
+
+struct SegmentedThrottleState {
+    epoch: Instant,
+    active_limit: AtomicUsize,
+    throttled: AtomicBool,
+    cooldown_until_ms: AtomicU64,
+    next_reduce_allowed_ms: AtomicU64,
+}
+
+impl SegmentedThrottleState {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            epoch: Instant::now(),
+            active_limit: AtomicUsize::new(max_workers.max(1)),
+            throttled: AtomicBool::new(false),
+            cooldown_until_ms: AtomicU64::new(0),
+            next_reduce_allowed_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    fn effective_cap(&self) -> usize {
+        self.active_limit.load(Ordering::Relaxed).max(1)
+    }
+
+    fn is_throttled(&self) -> bool {
+        self.throttled.load(Ordering::Relaxed)
+    }
+
+    async fn wait_if_cooling_down(&self, worker_idx: usize, cancel: &DownloadCancelHandle) -> bool {
+        let now = self.now_ms();
+        let until = self.cooldown_until_ms.load(Ordering::Relaxed);
+        if until > now {
+            let remaining = (until - now).saturating_add((worker_idx as u64) * 150);
+            return sleep_or_cancel(cancel, Duration::from_millis(remaining)).await;
+        }
+        !cancel.is_stopped()
+    }
+
+    fn record_limit_or_transient(
+        &self,
+        status: StatusCode,
+        retry_after_secs: Option<u64>,
+        attempt: usize,
+        worker_idx: usize,
+    ) -> (Duration, usize) {
+        self.throttled.store(true, Ordering::Relaxed);
+        let delay = compute_retry_delay(Some(status), retry_after_secs, attempt, worker_idx);
+        let now = self.now_ms();
+        let until = now.saturating_add(delay.as_millis().min(u64::MAX as u128) as u64);
+        self.cooldown_until_ms.fetch_max(until, Ordering::Relaxed);
+
+        if is_rate_or_conn_limit_status(status) {
+            let allow_at = self.next_reduce_allowed_ms.load(Ordering::Relaxed);
+            if now >= allow_at
+                && self
+                    .next_reduce_allowed_ms
+                    .compare_exchange(
+                        allow_at,
+                        now.saturating_add(1000),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                let mut cur = self.active_limit.load(Ordering::Relaxed);
+                loop {
+                    let next = (cur / 2).max(1);
+                    if next == cur {
+                        break;
+                    }
+                    match self.active_limit.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+
+        (delay, self.effective_cap())
+    }
+}
+
 async fn download_single_stream(
     client: &Client,
     url: &str,
@@ -753,11 +961,40 @@ async fn download_single_stream(
     cancel: &Arc<DownloadCancelHandle>,
     on_progress: &Arc<dyn Fn(ProgressSnapshot) + Send + Sync>,
 ) -> Result<(u64, Option<u64>)> {
-    let req = apply_custom_headers(client.get(url), &item.headers);
-    let resp = req.send().await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("HTTP {} ao baixar arquivo", resp.status()));
-    }
+    let mut attempt = 0usize;
+    let resp = loop {
+        if cancel.is_stopped() {
+            return Ok((0, item.total_bytes));
+        }
+        let req = apply_custom_headers(client.get(url), &item.headers);
+        match req.send().await {
+            Ok(r) if r.status().is_success() => break r,
+            Ok(r) => {
+                let status = r.status();
+                let retry_after = parse_retry_after_secs(r.headers());
+                attempt += 1;
+                if is_transient_http_status(status) && attempt < 6 {
+                    let delay = compute_retry_delay(Some(status), retry_after, attempt, 0);
+                    if !sleep_or_cancel(cancel, delay).await {
+                        return Ok((0, item.total_bytes));
+                    }
+                    continue;
+                }
+                return Err(anyhow!("HTTP {} ao baixar arquivo", status));
+            }
+            Err(e) => {
+                attempt += 1;
+                if attempt < 4 {
+                    let delay = compute_retry_delay(None, None, attempt, 0);
+                    if !sleep_or_cancel(cancel, delay).await {
+                        return Ok((0, item.total_bytes));
+                    }
+                    continue;
+                }
+                return Err(e.into());
+            }
+        }
+    };
     let content_len = resp
         .headers()
         .get(CONTENT_LENGTH)
@@ -846,8 +1083,7 @@ async fn download_segmented_workstealing(
 
     // Pre-mark already completed segments
     let max_workers = item.connections.clamp(1, 32);
-    let active_limit = Arc::new(AtomicUsize::new(max_workers));
-    let throttled = Arc::new(AtomicBool::new(false));
+    let throttle = Arc::new(SegmentedThrottleState::new(max_workers));
     let url_arc = Arc::new(url.to_string());
     let headers_arc = Arc::new(item.headers.clone());
     let part_path_arc = Arc::new(part_path.to_path_buf());
@@ -910,8 +1146,7 @@ async fn download_segmented_workstealing(
         let part_path = part_path_arc.clone();
         let segments = segments_shared.clone();
         let active_workers = active_workers.clone();
-        let active_limit = active_limit.clone();
-        let throttled = throttled.clone();
+        let throttle = throttle.clone();
         let limiter = limiter.clone();
         let cancel = cancel.clone();
         let bytes_window = bytes_this_window.clone();
@@ -923,7 +1158,7 @@ async fn download_segmented_workstealing(
                     break;
                 }
 
-                let cap = active_limit.load(Ordering::Relaxed).max(1);
+                let cap = throttle.effective_cap();
                 if worker_idx >= cap {
                     let any_unfinished = {
                         let segs = segments.lock();
@@ -932,8 +1167,14 @@ async fn download_segmented_workstealing(
                     if !any_unfinished {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if !sleep_or_cancel(&cancel, Duration::from_millis(250)).await {
+                        break;
+                    }
                     continue;
+                }
+
+                if !throttle.wait_if_cooling_down(worker_idx, &cancel).await {
+                    break;
                 }
 
                 // Pick next unclaimed incomplete segment, or work-steal half of the largest remaining segment
@@ -950,12 +1191,12 @@ async fn download_segmented_workstealing(
                         }
                     }
 
-                    // Work-stealing: split the largest remaining active segment if >= 512 KiB remains (disabled when throttled)
-                    if chosen.is_none() && !throttled.load(Ordering::Relaxed) {
+                    // Work-stealing: split the largest remaining active segment if >= 1 MiB remains (disabled when throttled)
+                    if chosen.is_none() && !throttle.is_throttled() {
                         let mut best: Option<(usize, u64)> = None;
                         for (i, s) in segs.iter().enumerate() {
                             let rem = s.remaining();
-                            if !s.done && rem >= 512 * 1024 {
+                            if !s.done && rem >= WORK_STEAL_MIN_REMAINING_BYTES {
                                 if best.map_or(true, |(_, best_rem)| rem > best_rem) {
                                     best = Some((i, rem));
                                 }
@@ -991,7 +1232,9 @@ async fn download_segmented_workstealing(
 
                 let Some(seg_idx) = seg_idx_opt else {
                     if any_active_or_pending {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if !sleep_or_cancel(&cancel, Duration::from_millis(150)).await {
+                            break;
+                        }
                         continue;
                     }
                     break;
@@ -1005,8 +1248,7 @@ async fn download_segmented_workstealing(
                     seg_idx,
                     worker_idx,
                     &segments,
-                    &active_limit,
-                    &throttled,
+                    &throttle,
                     &limiter,
                     &cancel,
                     &bytes_window,
@@ -1056,8 +1298,7 @@ async fn download_segment_loop(
     seg_idx: usize,
     worker_idx: usize,
     segments: &Arc<Mutex<Vec<SegmentState>>>,
-    active_limit: &Arc<AtomicUsize>,
-    throttled: &Arc<AtomicBool>,
+    throttle: &Arc<SegmentedThrottleState>,
     limiter: &BandwidthLimiter,
     cancel: &Arc<DownloadCancelHandle>,
     bytes_window: &Arc<AtomicU64>,
@@ -1067,6 +1308,13 @@ async fn download_segment_loop(
         if cancel.is_stopped() {
             return Ok(());
         }
+        if !throttle.wait_if_cooling_down(worker_idx, cancel).await {
+            return Ok(());
+        }
+        if worker_idx >= throttle.effective_cap() {
+            return Ok(());
+        }
+
         let (range_start, range_end) = {
             let mut segs = segments.lock();
             let seg = &mut segs[seg_idx];
@@ -1085,51 +1333,54 @@ async fn download_segment_loop(
             Ok(r) => r,
             Err(e) => {
                 attempts += 1;
-                if attempts >= 5 {
+                if attempts >= 6 {
                     return Err(e.into());
                 }
-                tokio::time::sleep(Duration::from_millis(600 * attempts as u64)).await;
+                let delay = compute_retry_delay(None, None, attempts, worker_idx);
+                if !sleep_or_cancel(cancel, delay).await {
+                    return Ok(());
+                }
                 continue;
             }
         };
 
         let status = resp.status();
-        if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
-            let is_rate_or_conn_limit = matches!(
-                status,
-                reqwest::StatusCode::FORBIDDEN
-                    | reqwest::StatusCode::TOO_MANY_REQUESTS
-                    | reqwest::StatusCode::SERVICE_UNAVAILABLE
-            );
-
-            if is_rate_or_conn_limit {
-                throttled.store(true, Ordering::Relaxed);
-                let prev = active_limit.load(Ordering::Relaxed);
-                let next_cap = if prev > 1 { (prev / 2).max(1) } else { 1 };
-                let _ = active_limit.compare_exchange(
-                    prev,
-                    next_cap,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-                let effective_cap = active_limit.load(Ordering::Relaxed).max(1);
-                if worker_idx >= effective_cap {
-                    // Release this segment so surviving workers can finish it at lower concurrency
-                    return Ok(());
-                }
-            }
+        if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
+            let retry_after = parse_retry_after_secs(resp.headers());
+            let is_transient_or_limit =
+                is_transient_http_status(status) || is_rate_or_conn_limit_status(status);
 
             attempts += 1;
-            let max_attempts = if is_rate_or_conn_limit { 6 } else { 4 };
+            let max_attempts = if is_transient_http_status(status) {
+                10
+            } else if status == StatusCode::FORBIDDEN {
+                6
+            } else {
+                4
+            };
+
+            let delay = if is_transient_or_limit {
+                let (delay, effective_cap) = throttle.record_limit_or_transient(
+                    status,
+                    retry_after,
+                    attempts,
+                    worker_idx,
+                );
+                if worker_idx >= effective_cap {
+                    // Release this segment so surviving workers can finish it after the shared cooldown
+                    return Ok(());
+                }
+                delay
+            } else {
+                compute_retry_delay(Some(status), retry_after, attempts, worker_idx)
+            };
+
             if attempts >= max_attempts {
                 return Err(anyhow!("HTTP {status} no segmento {seg_idx}"));
             }
-            let delay_ms = if is_rate_or_conn_limit {
-                1200 * attempts as u64 + (worker_idx as u64 * 150)
-            } else {
-                600 * attempts as u64
-            };
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if !sleep_or_cancel(cancel, delay).await {
+                return Ok(());
+            }
             continue;
         }
 
@@ -1150,7 +1401,7 @@ async fn download_segment_loop(
                 Ok(b) => b,
                 Err(e) => {
                     attempts += 1;
-                    if attempts >= 4 {
+                    if attempts >= 6 {
                         return Err(e.into());
                     }
                     break;
@@ -1182,6 +1433,7 @@ async fn download_segment_loop(
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(&chunk[..allowed_len])?;
             offset += allowed_len as u64;
+            attempts = 0;
             bytes_window.fetch_add(allowed_len as u64, Ordering::Relaxed);
 
             let finished = {
@@ -1340,6 +1592,307 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_retry_after_and_computes_backoff() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert_eq!(parse_retry_after_secs(&headers), Some(5));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("999"));
+        assert_eq!(parse_retry_after_secs(&headers), Some(MAX_RETRY_AFTER_SECS));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        assert_eq!(parse_retry_after_secs(&headers), Some(1));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert_eq!(parse_retry_after_secs(&headers), None);
+
+        assert_eq!(
+            compute_retry_delay(Some(StatusCode::SERVICE_UNAVAILABLE), Some(3), 1, 2),
+            Duration::from_millis(3400)
+        );
+        assert_eq!(
+            compute_retry_delay(Some(StatusCode::SERVICE_UNAVAILABLE), None, 2, 0),
+            Duration::from_millis(3000)
+        );
+    }
+
+    #[test]
+    fn throttle_state_halves_concurrency_once_per_window_and_sets_cooldown() {
+        let throttle = SegmentedThrottleState::new(8);
+        assert_eq!(throttle.effective_cap(), 8);
+        assert!(!throttle.is_throttled());
+
+        let (delay1, cap1) =
+            throttle.record_limit_or_transient(StatusCode::SERVICE_UNAVAILABLE, Some(2), 1, 0);
+        assert_eq!(delay1, Duration::from_secs(2));
+        assert_eq!(cap1, 4);
+        assert!(throttle.is_throttled());
+        assert!(throttle.cooldown_until_ms.load(Ordering::Relaxed) >= 2000);
+
+        // Concurrent 503 within the same 1s window must NOT double-halve cap
+        let (_, cap2) =
+            throttle.record_limit_or_transient(StatusCode::TOO_MANY_REQUESTS, Some(2), 1, 3);
+        assert_eq!(cap2, 4);
+    }
+
+    fn test_http_item(url: String, dir: PathBuf, filename: &str, connections: usize) -> DownloadItem {
+        use crate::model::DownloadKind;
+        DownloadItem {
+            id: uuid::Uuid::new_v4(),
+            package_id: None,
+            part_index: None,
+            part_total: None,
+            kind: DownloadKind::Http,
+            status: DownloadStatus::Queued,
+            url,
+            filename: filename.to_string(),
+            save_dir: dir.clone(),
+            file_path: dir.join(filename),
+            category: FileCategory::Other,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            speed_bps: 0,
+            upload_speed_bps: 0,
+            eta_seconds: None,
+            connections,
+            supports_ranges: false,
+            segments: Vec::new(),
+            etag: None,
+            last_modified: None,
+            headers: HashMap::new(),
+            checksum_expected: None,
+            checksum_verified: None,
+            media_info: None,
+            torrent_info: None,
+            auto_extract: false,
+            extractor_override: None,
+            extract_password: None,
+            extracted_to: None,
+            extraction_status: None,
+            extraction_progress: None,
+            created_at: chrono::Utc::now(),
+            completed_at: None,
+            error: None,
+            priority: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn segmented_download_recovers_from_503_and_429_rate_limits() {
+        use axum::{
+            Router,
+            body::Body,
+            extract::State,
+            http::{HeaderMap as AxumHeaders, Response, StatusCode as AxumStatus},
+            routing::head,
+        };
+
+        #[derive(Clone)]
+        struct MockState {
+            payload: Arc<Vec<u8>>,
+            range_hits: Arc<AtomicUsize>,
+        }
+
+        async fn handle_head(State(state): State<MockState>) -> impl IntoResponse {
+            Response::builder()
+                .status(AxumStatus::OK)
+                .header("Content-Length", state.payload.len().to_string())
+                .header("Accept-Ranges", "bytes")
+                .header("Content-Disposition", r#"attachment; filename="payload.bin""#)
+                .body(Body::empty())
+                .unwrap()
+        }
+
+        async fn handle_get(
+            State(state): State<MockState>,
+            req_headers: AxumHeaders,
+        ) -> impl IntoResponse {
+            let hit = state.range_hits.fetch_add(1, Ordering::SeqCst);
+            let range_header = req_headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+
+            // Simulate CDN returning 503 and 429 on bursts / late Range requests before recovering
+            if hit == 2 || hit == 3 {
+                return Response::builder()
+                    .status(AxumStatus::SERVICE_UNAVAILABLE)
+                    .header("Retry-After", "1")
+                    .body(Body::from("busy"))
+                    .unwrap();
+            }
+            if hit == 5 {
+                return Response::builder()
+                    .status(AxumStatus::TOO_MANY_REQUESTS)
+                    .header("Retry-After", "1")
+                    .body(Body::from("slow down"))
+                    .unwrap();
+            }
+
+            if let Some(spec) = range_header.strip_prefix("bytes=") {
+                if let Some((start_s, end_s)) = spec.split_once('-') {
+                    let start: usize = start_s.parse().unwrap_or(0);
+                    let end: usize = end_s
+                        .parse::<usize>()
+                        .unwrap_or(state.payload.len() - 1)
+                        .min(state.payload.len() - 1);
+                    let slice = state.payload[start..=end].to_vec();
+                    return Response::builder()
+                        .status(AxumStatus::PARTIAL_CONTENT)
+                        .header("Content-Length", slice.len().to_string())
+                        .header(
+                            "Content-Range",
+                            format!("bytes {start}-{end}/{}", state.payload.len()),
+                        )
+                        .body(Body::from(slice))
+                        .unwrap();
+                }
+            }
+
+            Response::builder()
+                .status(AxumStatus::OK)
+                .header("Content-Length", state.payload.len().to_string())
+                .body(Body::from((*state.payload).clone()))
+                .unwrap()
+        }
+
+        use axum::response::IntoResponse;
+
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let state = MockState {
+            payload: Arc::new(payload.clone()),
+            range_hits: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let app = Router::new()
+            .route("/file.bin", head(handle_head).get(handle_get))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("vortex_http_503_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let url = format!("http://{addr}/file.bin");
+        let item = test_http_item(url, dir.clone(), "payload.bin", 8);
+        let client = build_http_client().unwrap();
+        let limiter = BandwidthLimiter::new(0);
+        let cancel = Arc::new(DownloadCancelHandle::new());
+        let on_progress: Arc<dyn Fn(ProgressSnapshot) + Send + Sync> = Arc::new(|_| {});
+
+        let finished = run_http_download_with_options(
+            client,
+            item,
+            false,
+            false,
+            limiter,
+            cancel,
+            on_progress,
+        )
+        .await
+        .expect("segmented download should recover from 503 and 429");
+
+        assert_eq!(finished.status, DownloadStatus::Completed);
+        assert_eq!(finished.downloaded_bytes, payload.len() as u64);
+        let disk_bytes = std::fs::read(&finished.file_path).unwrap();
+        assert_eq!(disk_bytes, payload);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_and_single_stream_recover_from_transient_503() {
+        use axum::{
+            Router,
+            body::Body,
+            extract::State,
+            http::{Response, StatusCode as AxumStatus},
+            response::IntoResponse,
+            routing::get,
+        };
+
+        #[derive(Clone)]
+        struct SingleMockState {
+            payload: Arc<Vec<u8>>,
+            hits: Arc<AtomicUsize>,
+        }
+
+        async fn handle_get(State(state): State<SingleMockState>) -> impl IntoResponse {
+            let hit = state.hits.fetch_add(1, Ordering::SeqCst);
+            // Hit 0 = probe fallback GET (HEAD is 405 Method Not Allowed -> falls back to GET)
+            // Hit 1 = probe retry succeeds
+            // Hit 2 = single_stream initial GET gets 503
+            // Hit 3 = single_stream retry succeeds
+            if hit == 0 || hit == 2 {
+                return Response::builder()
+                    .status(AxumStatus::SERVICE_UNAVAILABLE)
+                    .header("Retry-After", "1")
+                    .body(Body::from("temporarily unavailable"))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(AxumStatus::OK)
+                .header("Content-Length", state.payload.len().to_string())
+                .body(Body::from((*state.payload).clone()))
+                .unwrap()
+        }
+
+        let payload = b"vortex-single-stream-503-recovery-ok".to_vec();
+        let state = SingleMockState {
+            payload: Arc::new(payload.clone()),
+            hits: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let app = Router::new()
+            .route("/single.bin", get(handle_get))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("vortex_single_503_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let url = format!("http://{addr}/single.bin");
+        let item = test_http_item(url, dir.clone(), "single.bin", 4);
+        let client = build_http_client().unwrap();
+        let limiter = BandwidthLimiter::new(0);
+        let cancel = Arc::new(DownloadCancelHandle::new());
+        let on_progress: Arc<dyn Fn(ProgressSnapshot) + Send + Sync> = Arc::new(|_| {});
+
+        let finished = run_http_download_with_options(
+            client,
+            item,
+            false,
+            false,
+            limiter,
+            cancel,
+            on_progress,
+        )
+        .await
+        .expect("probe and single-stream should recover from transient 503");
+
+        assert_eq!(finished.status, DownloadStatus::Completed);
+        let disk_bytes = std::fs::read(&finished.file_path).unwrap();
+        assert_eq!(disk_bytes, payload);
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

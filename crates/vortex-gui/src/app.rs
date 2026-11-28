@@ -81,22 +81,30 @@ enum PasswordEditTarget {
 }
 
 #[derive(Debug, Clone)]
+struct DeleteDownloadEntry {
+    id: DownloadId,
+    filename: String,
+    file_path: PathBuf,
+    save_dir: PathBuf,
+    is_torrent_dir: bool,
+    torrent_file_count: usize,
+    is_active: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DeletePackageEntry {
+    id: PackageId,
+    name: String,
+    save_dir: PathBuf,
+    part_count: usize,
+}
+
+#[derive(Debug, Clone)]
 enum DeleteConfirmTarget {
-    Download {
-        id: DownloadId,
-        filename: String,
-        file_path: PathBuf,
-        save_dir: PathBuf,
-        is_torrent_dir: bool,
-        torrent_file_count: usize,
-        is_active: bool,
-    },
-    Package {
-        id: PackageId,
-        name: String,
-        save_dir: PathBuf,
-        part_count: usize,
-    },
+    Download(DeleteDownloadEntry),
+    Downloads(Vec<DeleteDownloadEntry>),
+    Package(DeletePackageEntry),
+    Packages(Vec<DeletePackageEntry>),
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +130,8 @@ pub struct VortexApp {
     search_query: String,
     category_filter: Option<FileCategory>,
     selected_id: Option<Uuid>,
+    selected_downloads: HashSet<DownloadId>,
+    selected_packages: HashSet<PackageId>,
     expanded_packages: HashSet<Uuid>,
 
     // Clipboard monitor
@@ -262,6 +272,8 @@ impl VortexApp {
             search_query: String::new(),
             category_filter: None,
             selected_id: None,
+            selected_downloads: HashSet::new(),
+            selected_packages: HashSet::new(),
             expanded_packages: HashSet::new(),
             last_clipboard: String::new(),
             last_clipboard_check: Instant::now(),
@@ -1252,6 +1264,9 @@ impl VortexApp {
             .collect();
         sort_items_for_display(&mut items);
 
+        let valid_ids: HashSet<DownloadId> = snap.downloads.iter().map(|d| d.id).collect();
+        self.selected_downloads.retain(|id| valid_ids.contains(id));
+
         if items.is_empty() {
             render_empty_state(
                 ui,
@@ -1261,6 +1276,153 @@ impl VortexApp {
             );
             return;
         }
+
+        let visible_ids: Vec<DownloadId> = items.iter().map(|d| d.id).collect();
+        let selected_visible: Vec<&DownloadItem> = items
+            .iter()
+            .copied()
+            .filter(|d| self.selected_downloads.contains(&d.id))
+            .collect();
+        let selected_count = selected_visible.len();
+        let total_visible = items.len();
+        let mut all_visible_selected = total_visible > 0 && selected_count == total_visible;
+        let partial_visible_selected = selected_count > 0 && selected_count < total_visible;
+
+        Frame::new()
+            .fill(to_c32(theme.bg_secondary))
+            .stroke(Stroke::new(1.0, to_c32(theme.border)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let master_cb = egui::Checkbox::new(&mut all_visible_selected, "")
+                        .indeterminate(partial_visible_selected);
+                    if ui
+                        .add(master_cb)
+                        .on_hover_text("Selecionar ou desmarcar todos os downloads visíveis")
+                        .changed()
+                    {
+                        toggle_visible_selection(
+                            &mut self.selected_downloads,
+                            &visible_ids,
+                            all_visible_selected,
+                        );
+                    }
+
+                    let summary = if selected_count == 0 {
+                        format!("Selecionar todos ({total_visible})")
+                    } else {
+                        let sel_bytes: u64 =
+                            selected_visible.iter().filter_map(|d| d.total_bytes).sum();
+                        if sel_bytes > 0 {
+                            format!(
+                                "{selected_count} de {total_visible} selecionado(s) • {}",
+                                format_bytes(sel_bytes)
+                            )
+                        } else {
+                            format!("{selected_count} de {total_visible} selecionado(s)")
+                        }
+                    };
+                    ui.label(
+                        RichText::new(summary)
+                            .small()
+                            .color(if selected_count > 0 {
+                                to_c32(theme.text_primary)
+                            } else {
+                                to_c32(theme.text_muted)
+                            }),
+                    );
+
+                    if selected_count > 0 {
+                        let pausable_ids: Vec<DownloadId> = selected_visible
+                            .iter()
+                            .filter(|d| d.status.is_active() || d.status == DownloadStatus::Queued)
+                            .map(|d| d.id)
+                            .collect();
+                        let resumable_ids: Vec<DownloadId> = selected_visible
+                            .iter()
+                            .filter(|d| {
+                                matches!(
+                                    d.status,
+                                    DownloadStatus::Paused | DownloadStatus::Failed(_)
+                                )
+                            })
+                            .map(|d| d.id)
+                            .collect();
+
+                        if !pausable_ids.is_empty()
+                            && ui
+                                .button(format!("Pausar ({})", pausable_ids.len()))
+                                .on_hover_text("Pausar todos os downloads selecionados ativos/na fila")
+                                .clicked()
+                        {
+                            for id in pausable_ids {
+                                self.manager.pause_download(id);
+                            }
+                        }
+                        if !resumable_ids.is_empty()
+                            && accent_button(
+                                ui,
+                                format!("Retomar ({})", resumable_ids.len()),
+                                theme,
+                            )
+                            .on_hover_text("Retomar todos os downloads selecionados pausados/com falha")
+                            .clicked()
+                        {
+                            for id in resumable_ids {
+                                self.manager.resume_download(id);
+                            }
+                        }
+                        if ui
+                            .button(format!("Remover ({selected_count})"))
+                            .on_hover_text("Remover selecionados da lista (mantém os arquivos no disco)")
+                            .clicked()
+                        {
+                            for d in &selected_visible {
+                                self.manager.remove_download(d.id, false);
+                                self.selected_downloads.remove(&d.id);
+                                if self.selected_id == Some(d.id) {
+                                    self.selected_id = None;
+                                }
+                            }
+                        }
+                        if danger_outline_button(
+                            ui,
+                            format!("Excluir ({selected_count})"),
+                            theme,
+                        )
+                        .on_hover_text("Remover selecionados da lista e excluir arquivos do disco")
+                        .clicked()
+                        {
+                            let entries: Vec<DeleteDownloadEntry> = selected_visible
+                                .iter()
+                                .map(|d| make_delete_download_entry(d))
+                                .collect();
+                            self.delete_confirm_target = if entries.len() == 1 {
+                                Some(DeleteConfirmTarget::Download(entries.into_iter().next().unwrap()))
+                            } else {
+                                Some(DeleteConfirmTarget::Downloads(entries))
+                            };
+                        }
+                        if ui
+                            .button("Limpar")
+                            .on_hover_text("Desmarcar seleção")
+                            .clicked()
+                        {
+                            self.selected_downloads.clear();
+                        }
+                    } else if !self.selected_downloads.is_empty() {
+                        if ui
+                            .button(format!("Limpar seleção ({})", self.selected_downloads.len()))
+                            .on_hover_text("Limpar seleção de itens fora do filtro atual")
+                            .clicked()
+                        {
+                            self.selected_downloads.clear();
+                        }
+                    }
+                });
+            });
+        ui.add_space(6.0);
 
         ScrollArea::vertical().show(ui, |ui| {
             for item in items {
@@ -1272,8 +1434,15 @@ impl VortexApp {
 
     fn render_download_card(&mut self, ui: &mut Ui, item: &DownloadItem, theme: &ThemeConfig) {
         let is_selected = self.selected_id == Some(item.id);
+        let mut is_checked = self.selected_downloads.contains(&item.id);
+        let accent = to_c32(theme.accent);
         let stroke = if is_selected {
-            Stroke::new(1.5, to_c32(theme.accent))
+            Stroke::new(1.5, accent)
+        } else if is_checked {
+            Stroke::new(
+                1.25,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170),
+            )
         } else {
             Stroke::new(1.0, to_c32(theme.border))
         };
@@ -1317,11 +1486,11 @@ impl VortexApp {
                 let scale = theme.font_scale.clamp(0.8, 1.4);
                 let prio_extra = if !item.status.is_finished() { 64.0 } else { 0.0 };
                 let single_row_needed = (if is_archive {
-                    830.0
+                    856.0
                 } else if is_compressible_video {
-                    730.0
+                    756.0
                 } else {
-                    630.0
+                    656.0
                 } + prio_extra)
                     * scale;
 
@@ -1457,43 +1626,19 @@ impl VortexApp {
                             .clicked()
                         {
                             app.manager.remove_download(item.id, false);
+                            app.selected_downloads.remove(&item.id);
                             if app.selected_id == Some(item.id) {
                                 app.selected_id = None;
                             }
                         }
                     }
                     6 => {
-                        let err_c = to_c32(theme.error);
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Excluir").color(err_c))
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(
-                                            err_c.r(),
-                                            err_c.g(),
-                                            err_c.b(),
-                                            110,
-                                        ),
-                                    )),
-                            )
+                        if danger_outline_button(ui, "Excluir", theme)
                             .on_hover_text("Remover da lista e excluir arquivo(s) do disco")
                             .clicked()
                         {
-                            let torrent_file_count = item
-                                .torrent_info
-                                .as_ref()
-                                .map_or(0, |ti| ti.files.len());
-                            app.delete_confirm_target = Some(DeleteConfirmTarget::Download {
-                                id: item.id,
-                                filename: item.filename.clone(),
-                                file_path: item.file_path.clone(),
-                                save_dir: item.save_dir.clone(),
-                                is_torrent_dir: item.kind == DownloadKind::Torrent
-                                    && item.file_path == item.save_dir,
-                                torrent_file_count,
-                                is_active: item.status.is_active(),
-                            });
+                            app.delete_confirm_target =
+                                Some(DeleteConfirmTarget::Download(make_delete_download_entry(item)));
                         }
                     }
                     _ => {}
@@ -1530,9 +1675,17 @@ impl VortexApp {
 
                 if avail_w >= single_row_needed {
                     let mut toggle_select = false;
+                    let mut check_changed = false;
                     egui::Sides::new().shrink_left().truncate().show(
                         ui,
                         |ui| {
+                            if ui
+                                .checkbox(&mut is_checked, "")
+                                .on_hover_text("Selecionar para ações em lote")
+                                .changed()
+                            {
+                                check_changed = true;
+                            }
                             pill(ui, item.category.label(), to_c32(theme.accent), theme);
                             if let (Some(idx), Some(total)) = (item.part_index, item.part_total) {
                                 pill(
@@ -1579,12 +1732,30 @@ impl VortexApp {
                             render_priority_controls(self, ui);
                         },
                     );
+                    if check_changed {
+                        if is_checked {
+                            self.selected_downloads.insert(item.id);
+                        } else {
+                            self.selected_downloads.remove(&item.id);
+                        }
+                    }
                     if toggle_select {
                         self.selected_id = if is_selected { None } else { Some(item.id) };
                     }
                 } else {
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(&mut is_checked, "")
+                                .on_hover_text("Selecionar para ações em lote")
+                                .changed()
+                            {
+                                if is_checked {
+                                    self.selected_downloads.insert(item.id);
+                                } else {
+                                    self.selected_downloads.remove(&item.id);
+                                }
+                            }
                             pill(ui, item.category.label(), to_c32(theme.accent), theme);
                             if ui
                                 .add(
@@ -1822,6 +1993,9 @@ impl VortexApp {
         );
         ui.add_space(10.0);
 
+        let valid_pkg_ids: HashSet<PackageId> = snap.packages.iter().map(|p| p.id).collect();
+        self.selected_packages.retain(|id| valid_pkg_ids.contains(id));
+
         if snap.packages.is_empty() {
             render_empty_state(
                 ui,
@@ -1831,6 +2005,130 @@ impl VortexApp {
             );
             return;
         }
+
+        let pkg_ids: Vec<PackageId> = snap.packages.iter().map(|p| p.id).collect();
+        let selected_pkgs: Vec<&vortex_core::model::DownloadPackage> = snap
+            .packages
+            .iter()
+            .filter(|p| self.selected_packages.contains(&p.id))
+            .collect();
+        let pkg_sel_count = selected_pkgs.len();
+        let pkg_total = snap.packages.len();
+        let mut all_pkgs_selected = pkg_total > 0 && pkg_sel_count == pkg_total;
+        let partial_pkgs_selected = pkg_sel_count > 0 && pkg_sel_count < pkg_total;
+
+        Frame::new()
+            .fill(to_c32(theme.bg_secondary))
+            .stroke(Stroke::new(1.0, to_c32(theme.border)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let master_cb = egui::Checkbox::new(&mut all_pkgs_selected, "")
+                        .indeterminate(partial_pkgs_selected);
+                    if ui
+                        .add(master_cb)
+                        .on_hover_text("Selecionar ou desmarcar todos os pacotes")
+                        .changed()
+                    {
+                        toggle_visible_selection(
+                            &mut self.selected_packages,
+                            &pkg_ids,
+                            all_pkgs_selected,
+                        );
+                    }
+
+                    let summary = if pkg_sel_count == 0 {
+                        format!("Selecionar todos ({pkg_total})")
+                    } else {
+                        format!("{pkg_sel_count} de {pkg_total} pacote(s) selecionado(s)")
+                    };
+                    ui.label(
+                        RichText::new(summary)
+                            .small()
+                            .color(if pkg_sel_count > 0 {
+                                to_c32(theme.text_primary)
+                            } else {
+                                to_c32(theme.text_muted)
+                            }),
+                    );
+
+                    if pkg_sel_count > 0 {
+                        if accent_button(
+                            ui,
+                            format!("Retomar ({pkg_sel_count})"),
+                            theme,
+                        )
+                        .on_hover_text("Retomar todas as partes dos pacotes selecionados")
+                        .clicked()
+                        {
+                            for pkg in &selected_pkgs {
+                                for pid in &pkg.item_ids {
+                                    self.manager.resume_download(*pid);
+                                }
+                            }
+                        }
+                        if ui
+                            .button(format!("Pausar ({pkg_sel_count})"))
+                            .on_hover_text("Pausar todas as partes dos pacotes selecionados")
+                            .clicked()
+                        {
+                            for pkg in &selected_pkgs {
+                                for pid in &pkg.item_ids {
+                                    self.manager.pause_download(*pid);
+                                }
+                            }
+                        }
+                        if ui
+                            .button(format!("Remover ({pkg_sel_count})"))
+                            .on_hover_text("Remover pacotes selecionados da lista (mantém arquivos no disco)")
+                            .clicked()
+                        {
+                            for pkg in &selected_pkgs {
+                                self.manager.remove_package(pkg.id, false);
+                                self.selected_packages.remove(&pkg.id);
+                                for pid in &pkg.item_ids {
+                                    self.selected_downloads.remove(pid);
+                                    if self.selected_id == Some(*pid) {
+                                        self.selected_id = None;
+                                    }
+                                }
+                            }
+                        }
+                        if danger_outline_button(
+                            ui,
+                            format!("Excluir ({pkg_sel_count})"),
+                            theme,
+                        )
+                        .on_hover_text("Remover pacotes selecionados da lista e excluir arquivos do disco")
+                        .clicked()
+                        {
+                            let entries: Vec<DeletePackageEntry> = selected_pkgs
+                                .iter()
+                                .map(|pkg| DeletePackageEntry {
+                                    id: pkg.id,
+                                    name: pkg.name.clone(),
+                                    save_dir: pkg.save_dir.clone(),
+                                    part_count: pkg.item_ids.len(),
+                                })
+                                .collect();
+                            self.delete_confirm_target = if entries.len() == 1 {
+                                Some(DeleteConfirmTarget::Package(entries.into_iter().next().unwrap()))
+                            } else {
+                                Some(DeleteConfirmTarget::Packages(entries))
+                            };
+                        }
+                        if ui
+                            .button("Limpar")
+                            .on_hover_text("Desmarcar seleção")
+                            .clicked()
+                        {
+                            self.selected_packages.clear();
+                        }
+                    }
+                });
+            });
+        ui.add_space(6.0);
 
         let (default_ext_id, extractors) = {
             let s = self.manager.settings.read();
@@ -1856,16 +2154,26 @@ impl VortexApp {
                     0.0
                 };
                 let expanded = self.expanded_packages.contains(&pkg.id);
+                let mut pkg_checked = self.selected_packages.contains(&pkg.id);
+                let accent = to_c32(theme.accent);
+                let pkg_stroke = if pkg_checked {
+                    Stroke::new(
+                        1.25,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170),
+                    )
+                } else {
+                    Stroke::new(1.0, to_c32(theme.border))
+                };
 
                 Frame::new()
                     .fill(to_c32(theme.bg_card))
-                    .stroke(Stroke::new(1.0, to_c32(theme.border)))
+                    .stroke(pkg_stroke)
                     .corner_radius(CornerRadius::same(theme.corner_radius as u8))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
                         let avail_w = ui.available_width();
                         let scale = theme.font_scale.clamp(0.8, 1.4);
-                        let single_row_needed = 920.0 * scale;
+                        let single_row_needed = 946.0 * scale;
                         let pkg_all_done = !parts.is_empty()
                             && parts.iter().all(|p| p.status == DownloadStatus::Completed);
                         let pkg_extracting = pkg
@@ -2002,32 +2310,27 @@ impl VortexApp {
                                     .clicked()
                                 {
                                     app.manager.remove_package(pkg.id, false);
+                                    app.selected_packages.remove(&pkg.id);
+                                    for pid in &pkg.item_ids {
+                                        app.selected_downloads.remove(pid);
+                                        if app.selected_id == Some(*pid) {
+                                            app.selected_id = None;
+                                        }
+                                    }
                                 }
                             }
                             7 => {
-                                let err_c = to_c32(theme.error);
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new("Excluir").color(err_c))
-                                            .stroke(Stroke::new(
-                                                1.0,
-                                                Color32::from_rgba_unmultiplied(
-                                                    err_c.r(),
-                                                    err_c.g(),
-                                                    err_c.b(),
-                                                    110,
-                                                ),
-                                            )),
-                                    )
+                                if danger_outline_button(ui, "Excluir", theme)
                                     .on_hover_text("Remover pacote da lista e excluir arquivos do disco")
                                     .clicked()
                                 {
-                                    app.delete_confirm_target = Some(DeleteConfirmTarget::Package {
-                                        id: pkg.id,
-                                        name: pkg.name.clone(),
-                                        save_dir: pkg.save_dir.clone(),
-                                        part_count: parts.len(),
-                                    });
+                                    app.delete_confirm_target =
+                                        Some(DeleteConfirmTarget::Package(DeletePackageEntry {
+                                            id: pkg.id,
+                                            name: pkg.name.clone(),
+                                            save_dir: pkg.save_dir.clone(),
+                                            part_count: parts.len(),
+                                        }));
                                 }
                             }
                             _ => {}
@@ -2035,9 +2338,17 @@ impl VortexApp {
 
                         if avail_w >= single_row_needed {
                             let mut toggle_expand = false;
+                            let mut pkg_check_changed = false;
                             egui::Sides::new().shrink_left().truncate().show(
                                 ui,
                                 |ui| {
+                                    if ui
+                                        .checkbox(&mut pkg_checked, "")
+                                        .on_hover_text("Selecionar pacote para ações em lote")
+                                        .changed()
+                                    {
+                                        pkg_check_changed = true;
+                                    }
                                     if ui
                                         .button(if expanded { "[-]" } else { "[+]" })
                                         .clicked()
@@ -2072,6 +2383,13 @@ impl VortexApp {
                                     }
                                 },
                             );
+                            if pkg_check_changed {
+                                if pkg_checked {
+                                    self.selected_packages.insert(pkg.id);
+                                } else {
+                                    self.selected_packages.remove(&pkg.id);
+                                }
+                            }
                             if toggle_expand {
                                 if expanded {
                                     self.expanded_packages.remove(&pkg.id);
@@ -2082,6 +2400,17 @@ impl VortexApp {
                         } else {
                             ui.vertical(|ui| {
                                 ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .checkbox(&mut pkg_checked, "")
+                                        .on_hover_text("Selecionar pacote para ações em lote")
+                                        .changed()
+                                    {
+                                        if pkg_checked {
+                                            self.selected_packages.insert(pkg.id);
+                                        } else {
+                                            self.selected_packages.remove(&pkg.id);
+                                        }
+                                    }
                                     if ui
                                         .button(if expanded { "[-]" } else { "[+]" })
                                         .clicked()
@@ -4341,43 +4670,35 @@ impl VortexApp {
             .show(ctx, |ui| {
                 ui.set_min_width(450.0);
                 match &target {
-                    DeleteConfirmTarget::Download {
-                        id,
-                        filename,
-                        file_path,
-                        save_dir,
-                        is_torrent_dir,
-                        torrent_file_count,
-                        is_active,
-                    } => {
+                    DeleteConfirmTarget::Download(entry) => {
                         ui.label(
                             RichText::new("Deseja remover este download e apagar o arquivo do disco?")
                                 .color(to_c32(theme.text_primary)),
                         );
                         ui.add_space(6.0);
-                        if *is_torrent_dir && *torrent_file_count > 1 {
+                        if entry.is_torrent_dir && entry.torrent_file_count > 1 {
                             ui.label(
-                                RichText::new(filename)
+                                RichText::new(&entry.filename)
                                     .strong()
                                     .color(to_c32(theme.text_primary)),
                             );
                             ui.label(
                                 RichText::new(format!(
                                     "{} ({} arquivos)",
-                                    save_dir.display(),
-                                    torrent_file_count
+                                    entry.save_dir.display(),
+                                    entry.torrent_file_count
                                 ))
                                 .small()
                                 .color(to_c32(theme.text_muted)),
                             );
                         } else {
                             ui.label(
-                                RichText::new(file_path.display().to_string())
+                                RichText::new(entry.file_path.display().to_string())
                                     .small()
                                     .color(to_c32(theme.text_muted)),
                             );
                         }
-                        if *is_active {
+                        if entry.is_active {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new("O download está ativo no momento e será cancelado antes da exclusão.")
@@ -4392,15 +4713,17 @@ impl VortexApp {
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if danger_button(ui, "Excluir do disco", theme).clicked() {
-                                    self.manager.remove_download(*id, true);
-                                    if self.selected_id == Some(*id) {
+                                    self.manager.remove_download(entry.id, true);
+                                    self.selected_downloads.remove(&entry.id);
+                                    if self.selected_id == Some(entry.id) {
                                         self.selected_id = None;
                                     }
                                     self.delete_confirm_target = None;
                                 }
                                 if ui.button("Remover só da lista").clicked() {
-                                    self.manager.remove_download(*id, false);
-                                    if self.selected_id == Some(*id) {
+                                    self.manager.remove_download(entry.id, false);
+                                    self.selected_downloads.remove(&entry.id);
+                                    if self.selected_id == Some(entry.id) {
                                         self.selected_id = None;
                                     }
                                     self.delete_confirm_target = None;
@@ -4408,26 +4731,93 @@ impl VortexApp {
                             });
                         });
                     }
-                    DeleteConfirmTarget::Package {
-                        id,
-                        name,
-                        save_dir,
-                        part_count,
-                    } => {
+                    DeleteConfirmTarget::Downloads(entries) => {
+                        let count = entries.len();
+                        let active_count = entries.iter().filter(|e| e.is_active).count();
                         ui.label(
                             RichText::new(format!(
-                                "Deseja remover este pacote ({part_count} parte(s)) e apagar seus arquivos do disco?"
+                                "Deseja remover {count} download(s) selecionado(s) e apagar seus arquivos do disco?"
+                            ))
+                            .color(to_c32(theme.text_primary)),
+                        );
+                        ui.add_space(6.0);
+                        ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            for entry in entries.iter().take(6) {
+                                ui.label(
+                                    RichText::new(format!("• {}", entry.filename))
+                                        .small()
+                                        .color(to_c32(theme.text_primary)),
+                                );
+                            }
+                            if count > 6 {
+                                ui.label(
+                                    RichText::new(format!("… e mais {} item(ns)", count - 6))
+                                        .small()
+                                        .color(to_c32(theme.text_muted)),
+                                );
+                            }
+                        });
+                        if active_count > 0 {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{active_count} download(s) ativo(s) serão cancelados antes da exclusão."
+                                ))
+                                .small()
+                                .color(to_c32(theme.warning)),
+                            );
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Cancelar").clicked() {
+                                self.delete_confirm_target = None;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if danger_button(
+                                    ui,
+                                    format!("Excluir {count} do disco"),
+                                    theme,
+                                )
+                                .clicked()
+                                {
+                                    for entry in entries {
+                                        self.manager.remove_download(entry.id, true);
+                                        self.selected_downloads.remove(&entry.id);
+                                        if self.selected_id == Some(entry.id) {
+                                            self.selected_id = None;
+                                        }
+                                    }
+                                    self.delete_confirm_target = None;
+                                }
+                                if ui.button(format!("Remover {count} só da lista")).clicked() {
+                                    for entry in entries {
+                                        self.manager.remove_download(entry.id, false);
+                                        self.selected_downloads.remove(&entry.id);
+                                        if self.selected_id == Some(entry.id) {
+                                            self.selected_id = None;
+                                        }
+                                    }
+                                    self.delete_confirm_target = None;
+                                }
+                            });
+                        });
+                    }
+                    DeleteConfirmTarget::Package(entry) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Deseja remover este pacote ({} parte(s)) e apagar seus arquivos do disco?",
+                                entry.part_count
                             ))
                             .color(to_c32(theme.text_primary)),
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(name)
+                            RichText::new(&entry.name)
                                 .strong()
                                 .color(to_c32(theme.text_primary)),
                         );
                         ui.label(
-                            RichText::new(save_dir.display().to_string())
+                            RichText::new(entry.save_dir.display().to_string())
                                 .small()
                                 .color(to_c32(theme.text_muted)),
                         );
@@ -4438,11 +4828,71 @@ impl VortexApp {
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if danger_button(ui, "Excluir do disco", theme).clicked() {
-                                    self.manager.remove_package(*id, true);
+                                    self.manager.remove_package(entry.id, true);
+                                    self.selected_packages.remove(&entry.id);
                                     self.delete_confirm_target = None;
                                 }
                                 if ui.button("Remover só da lista").clicked() {
-                                    self.manager.remove_package(*id, false);
+                                    self.manager.remove_package(entry.id, false);
+                                    self.selected_packages.remove(&entry.id);
+                                    self.delete_confirm_target = None;
+                                }
+                            });
+                        });
+                    }
+                    DeleteConfirmTarget::Packages(entries) => {
+                        let count = entries.len();
+                        let total_parts: usize = entries.iter().map(|e| e.part_count).sum();
+                        ui.label(
+                            RichText::new(format!(
+                                "Deseja remover {count} pacote(s) ({total_parts} parte(s)) e apagar seus arquivos do disco?"
+                            ))
+                            .color(to_c32(theme.text_primary)),
+                        );
+                        ui.add_space(6.0);
+                        ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            for entry in entries.iter().take(6) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "• {} ({} parte(s))",
+                                        entry.name, entry.part_count
+                                    ))
+                                    .small()
+                                    .color(to_c32(theme.text_primary)),
+                                );
+                            }
+                            if count > 6 {
+                                ui.label(
+                                    RichText::new(format!("… e mais {} pacote(s)", count - 6))
+                                        .small()
+                                        .color(to_c32(theme.text_muted)),
+                                );
+                            }
+                        });
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Cancelar").clicked() {
+                                self.delete_confirm_target = None;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if danger_button(
+                                    ui,
+                                    format!("Excluir {count} do disco"),
+                                    theme,
+                                )
+                                .clicked()
+                                {
+                                    for entry in entries {
+                                        self.manager.remove_package(entry.id, true);
+                                        self.selected_packages.remove(&entry.id);
+                                    }
+                                    self.delete_confirm_target = None;
+                                }
+                                if ui.button(format!("Remover {count} só da lista")).clicked() {
+                                    for entry in entries {
+                                        self.manager.remove_package(entry.id, false);
+                                        self.selected_packages.remove(&entry.id);
+                                    }
                                     self.delete_confirm_target = None;
                                 }
                             });
@@ -5217,6 +5667,20 @@ fn danger_button(ui: &mut Ui, text: impl Into<String>, theme: &ThemeConfig) -> e
     )
 }
 
+fn danger_outline_button(
+    ui: &mut Ui,
+    text: impl Into<String>,
+    theme: &ThemeConfig,
+) -> egui::Response {
+    let err_c = to_c32(theme.error);
+    ui.add(
+        egui::Button::new(RichText::new(text.into()).color(err_c)).stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(err_c.r(), err_c.g(), err_c.b(), 110),
+        )),
+    )
+}
+
 fn nav_item(
     ui: &mut Ui,
     current: &mut NavTab,
@@ -5944,6 +6408,76 @@ mod tests {
         let names: Vec<&str> = refs.iter().map(|i| i.filename.as_str()).collect();
         assert_eq!(names, vec!["high.zip", "done.zip", "normal.zip", "low.zip"]);
     }
+
+    #[test]
+    fn toggle_visible_selection_only_affects_visible_ids() {
+        let mut selected = HashSet::new();
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let hidden = Uuid::new_v4();
+        selected.insert(hidden);
+
+        toggle_visible_selection(&mut selected, &[id1, id2], true);
+        assert!(selected.contains(&id1));
+        assert!(selected.contains(&id2));
+        assert!(selected.contains(&hidden));
+
+        toggle_visible_selection(&mut selected, &[id1, id2], false);
+        assert!(!selected.contains(&id1));
+        assert!(!selected.contains(&id2));
+        assert!(selected.contains(&hidden));
+    }
+
+    #[test]
+    fn make_delete_download_entry_captures_active_state_and_path() {
+        let now = chrono::Utc::now();
+        let item = DownloadItem {
+            id: Uuid::new_v4(),
+            package_id: None,
+            part_index: None,
+            part_total: None,
+            kind: DownloadKind::Http,
+            status: DownloadStatus::Downloading,
+            url: "https://example.com/file.zip".into(),
+            filename: "file.zip".into(),
+            save_dir: PathBuf::from("/tmp/dl"),
+            file_path: PathBuf::from("/tmp/dl/file.zip"),
+            category: FileCategory::Archive,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            speed_bps: 0,
+            upload_speed_bps: 0,
+            eta_seconds: None,
+            connections: 1,
+            supports_ranges: true,
+            segments: Vec::new(),
+            etag: None,
+            last_modified: None,
+            headers: HashMap::new(),
+            checksum_expected: None,
+            checksum_verified: None,
+            media_info: None,
+            torrent_info: None,
+            auto_extract: false,
+            extractor_override: None,
+            extract_password: None,
+            extracted_to: None,
+            extraction_status: None,
+            extraction_progress: None,
+            created_at: now,
+            completed_at: None,
+            error: None,
+            priority: 0,
+        };
+
+        let entry = make_delete_download_entry(&item);
+        assert_eq!(entry.id, item.id);
+        assert_eq!(entry.filename, "file.zip");
+        assert_eq!(entry.file_path, PathBuf::from("/tmp/dl/file.zip"));
+        assert!(entry.is_active);
+        assert!(!entry.is_torrent_dir);
+    }
 }
 
 fn sort_items_for_display(items: &mut [&DownloadItem]) {
@@ -6118,3 +6652,36 @@ fn extractor_combo_label(
         .unwrap_or(eff);
     format!("Extrair: {short}")
 }
+
+fn make_delete_download_entry(item: &DownloadItem) -> DeleteDownloadEntry {
+    let torrent_file_count = item
+        .torrent_info
+        .as_ref()
+        .map_or(0, |ti| ti.files.len());
+    DeleteDownloadEntry {
+        id: item.id,
+        filename: item.filename.clone(),
+        file_path: item.file_path.clone(),
+        save_dir: item.save_dir.clone(),
+        is_torrent_dir: item.kind == DownloadKind::Torrent && item.file_path == item.save_dir,
+        torrent_file_count,
+        is_active: item.status.is_active(),
+    }
+}
+
+fn toggle_visible_selection<T: Eq + std::hash::Hash + Copy>(
+    selected: &mut HashSet<T>,
+    visible_ids: &[T],
+    select: bool,
+) {
+    if select {
+        for id in visible_ids {
+            selected.insert(*id);
+        }
+    } else {
+        for id in visible_ids {
+            selected.remove(id);
+        }
+    }
+}
+

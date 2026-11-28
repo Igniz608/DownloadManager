@@ -617,6 +617,10 @@ impl eframe::App for VortexApp {
         self.render_video_compress_modal(&ctx, &snap, &theme);
         self.render_update_modal(&ctx, &theme);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.manager.persist_on_exit();
+    }
 }
 
 impl VortexApp {
@@ -5440,14 +5444,22 @@ fn render_segments_strip(ui: &mut Ui, item: &DownloadItem, theme: &ThemeConfig) 
     let accent = to_c32(theme.accent);
     let success = to_c32(theme.success);
     for seg in &item.segments {
+        if seg.downloaded == 0 && !seg.done {
+            continue;
+        }
         let x0 = rect.left() + (seg.start as f32 / total as f32) * rect.width();
         let seg_len = seg.total_len().max(1) as f32;
         let done_w = (seg.downloaded as f32 / total as f32) * rect.width();
         let full_w = (seg_len / total as f32) * rect.width();
         let color = if seg.done { success } else { accent };
+        let max_w = (rect.right() - x0).max(0.0);
+        let w = done_w.min(full_w).max(1.5).min(max_w);
+        if w <= 0.0 {
+            continue;
+        }
         let fill_rect = egui::Rect::from_min_size(
             egui::pos2(x0, rect.top()),
-            Vec2::new(done_w.min(full_w).max(1.5), rect.height()),
+            Vec2::new(w, rect.height()),
         );
         painter.rect_filled(fill_rect, 2.0, color);
     }

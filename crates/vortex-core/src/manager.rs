@@ -25,7 +25,9 @@ use crate::package_grabber::{
     find_missing_parts, is_fileditch_host, is_html_probe, is_vikingfile_host, probe_grabbed_links,
     resolve_indirect_http_url, sanitize_filename,
 };
-use crate::state::{PersistedState, load_settings, load_state, save_settings, save_state};
+use crate::state::{load_settings, load_state, save_settings};
+#[cfg(not(test))]
+use crate::state::{PersistedState, save_state};
 use crate::torrent_engine::{
     TorrentEngine, extract_magnet_info_hash, fallback_torrent_name,
 };
@@ -36,9 +38,15 @@ use reqwest::Client;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
+
+#[derive(Clone)]
+struct ActiveTaskHandle {
+    generation: u64,
+    cancel: Arc<DownloadCancelHandle>,
+}
 
 #[derive(Debug, Clone)]
 pub struct SpeedSample {
@@ -87,7 +95,8 @@ pub struct DownloadManager {
     compression_cancels: Arc<RwLock<HashMap<Uuid, Arc<AtomicBool>>>>,
     client: Client,
     limiter: BandwidthLimiter,
-    cancel_handles: Arc<RwLock<HashMap<DownloadId, Arc<DownloadCancelHandle>>>>,
+    cancel_handles: Arc<RwLock<HashMap<DownloadId, ActiveTaskHandle>>>,
+    next_task_gen: AtomicU64,
     torrent_engine: Arc<AsyncMutex<Option<Arc<TorrentEngine>>>>,
     runtime: tokio::runtime::Handle,
 }
@@ -143,6 +152,7 @@ impl DownloadManager {
             client,
             limiter,
             cancel_handles: Arc::new(RwLock::new(HashMap::new())),
+            next_task_gen: AtomicU64::new(1),
             torrent_engine: Arc::new(AsyncMutex::new(None)),
             runtime,
         });
@@ -219,11 +229,18 @@ impl DownloadManager {
     }
 
     fn persist_now(&self) {
-        let state = PersistedState {
-            downloads: self.downloads.read().clone(),
-            packages: self.packages.read().clone(),
-        };
-        let _ = save_state(&state);
+        #[cfg(not(test))]
+        {
+            let state = PersistedState {
+                downloads: self.downloads.read().clone(),
+                packages: self.packages.read().clone(),
+            };
+            let _ = save_state(&state);
+        }
+    }
+
+    pub fn persist_on_exit(&self) {
+        self.persist_now();
     }
 
     pub fn save_current_settings(&self) -> Result<()> {
@@ -330,13 +347,13 @@ impl DownloadManager {
                         .count();
                     (active, completed, failed, dls.len())
                 };
-                if last_status_sig != Some(status_sig) {
+                let status_changed = last_status_sig != Some(status_sig);
+                if status_changed {
                     last_status_sig = Some(status_sig);
+                    mgr.persist_now();
                     mgr.request_ui_repaint();
-                }
-
-                // Periodic state save every 5 seconds
-                if tick_count % 10 == 0 {
+                } else if (status_sig.0 > 0 && tick_count % 3 == 0) || tick_count % 20 == 0 {
+                    // Save every 1.5s while downloads are active so forced closes lose minimal progress
                     mgr.persist_now();
                 }
             }
@@ -683,8 +700,15 @@ impl DownloadManager {
         headers: HashMap<String, String>,
         paused: bool,
     ) {
+        let generation = self.next_task_gen.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(DownloadCancelHandle::new());
-        self.cancel_handles.write().insert(id, cancel.clone());
+        self.cancel_handles.write().insert(
+            id,
+            ActiveTaskHandle {
+                generation,
+                cancel: cancel.clone(),
+            },
+        );
 
         let mgr = self.clone();
         self.runtime.spawn(async move {
@@ -721,7 +745,9 @@ impl DownloadManager {
                 res = attach_fut => Some(res),
             };
 
-            mgr.cancel_handles.write().remove(&id);
+            if !mgr.finish_task_handle(id, generation) {
+                return;
+            }
 
             let Some(res) = outcome else {
                 if !cancel.cancelled.load(Ordering::SeqCst) {
@@ -1286,14 +1312,117 @@ impl DownloadManager {
         added_count
     }
 
-    fn start_download_task(self: &Arc<Self>, id: DownloadId) {
-        let item_opt = self.downloads.read().iter().find(|d| d.id == id).cloned();
-        let Some(item) = item_opt else {
-            return;
-        };
+    fn is_task_current_and_active(&self, id: DownloadId, generation: u64) -> bool {
+        self.cancel_handles
+            .read()
+            .get(&id)
+            .is_some_and(|entry| entry.generation == generation && !entry.cancel.is_stopped())
+    }
 
-        let cancel = Arc::new(DownloadCancelHandle::new());
-        self.cancel_handles.write().insert(id, cancel.clone());
+    fn finish_task_handle(&self, id: DownloadId, generation: u64) -> bool {
+        let mut handles = self.cancel_handles.write();
+        if handles.get(&id).is_some_and(|entry| entry.generation == generation) {
+            handles.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn complete_task_result(
+        &self,
+        id: DownloadId,
+        generation: u64,
+        cancel: &DownloadCancelHandle,
+        res: Result<DownloadItem>,
+    ) -> Option<DownloadItem> {
+        if !self.finish_task_handle(id, generation) {
+            return None;
+        }
+        if cancel.cancelled.load(Ordering::SeqCst) {
+            self.downloads.write().retain(|d| d.id != id);
+            return None;
+        }
+        match res {
+            Ok(mut finished_item) => {
+                if cancel.paused.load(Ordering::SeqCst)
+                    || finished_item.status == DownloadStatus::Paused
+                {
+                    finished_item.status = DownloadStatus::Paused;
+                    finished_item.speed_bps = 0;
+                    finished_item.eta_seconds = None;
+                    let mut dls = self.downloads.write();
+                    if let Some(slot) = dls.iter_mut().find(|d| d.id == id) {
+                        let preserve_queued = slot.status == DownloadStatus::Queued;
+                        let mut merged = merge_completed_download_item(slot, finished_item);
+                        if preserve_queued {
+                            merged.status = DownloadStatus::Queued;
+                            merged.speed_bps = 0;
+                            merged.eta_seconds = None;
+                        }
+                        *slot = merged;
+                    }
+                    return None;
+                }
+                let is_done = finished_item.status == DownloadStatus::Completed;
+                let merged_item = self.replace_item(finished_item);
+                if is_done {
+                    Some(merged_item)
+                } else {
+                    None
+                }
+            }
+            Err(e) => {
+                if cancel.paused.load(Ordering::SeqCst) {
+                    let mut dls = self.downloads.write();
+                    if let Some(slot) = dls.iter_mut().find(|d| d.id == id) {
+                        if slot.status != DownloadStatus::Queued {
+                            slot.status = DownloadStatus::Paused;
+                        }
+                        slot.speed_bps = 0;
+                        slot.eta_seconds = None;
+                    }
+                } else {
+                    self.mark_failed(id, e.to_string());
+                }
+                None
+            }
+        }
+    }
+
+    fn start_download_task(self: &Arc<Self>, id: DownloadId) {
+        let (item, generation, cancel) = {
+            let mut dls = self.downloads.write();
+            let mut handles = self.cancel_handles.write();
+            if handles.contains_key(&id) {
+                return;
+            }
+            let Some(d) = dls.iter_mut().find(|d| d.id == id) else {
+                return;
+            };
+            if d.kind == DownloadKind::Torrent || d.status != DownloadStatus::Queued {
+                return;
+            }
+            d.error = None;
+            d.status = if d.kind == DownloadKind::Http
+                && d.total_bytes.is_some()
+                && !d.segments.is_empty()
+            {
+                DownloadStatus::Downloading
+            } else {
+                DownloadStatus::Probing
+            };
+            let generation = self.next_task_gen.fetch_add(1, Ordering::Relaxed);
+            let cancel = Arc::new(DownloadCancelHandle::new());
+            handles.insert(
+                id,
+                ActiveTaskHandle {
+                    generation,
+                    cancel: cancel.clone(),
+                },
+            );
+            (d.clone(), generation, cancel)
+        };
 
         let mgr = self.clone();
         self.runtime.spawn(async move {
@@ -1304,11 +1433,14 @@ impl DownloadManager {
                     let cat_subfolders = mgr.settings.read().categorize_into_subfolders;
                     let mgr_cb = mgr.clone();
                     let on_prog = Arc::new(move |snap: ProgressSnapshot| {
-                        mgr_cb.apply_progress_snapshot(snap);
+                        mgr_cb.apply_progress_snapshot_for_gen(snap, generation);
                     });
                     let mgr_res = mgr.clone();
                     let resolve_dest: DestinationResolver = Arc::new(
                         move |dl_id, dir, desired_name, keep_own_part| {
+                            if !mgr_res.is_task_current_and_active(dl_id, generation) {
+                                return dir.join(desired_name);
+                            }
                             mgr_res.reserve_destination_for_item(
                                 dl_id,
                                 dir,
@@ -1332,14 +1464,13 @@ impl DownloadManager {
 
                     match res {
                         Ok(finished_item) => {
-                            mgr.cancel_handles.write().remove(&id);
-                            let is_done = finished_item.status == DownloadStatus::Completed;
-                            let merged_item = mgr.replace_item(finished_item);
-                            if is_done {
+                            if let Some(merged_item) =
+                                mgr.complete_task_result(id, generation, &cancel, Ok(finished_item))
+                            {
                                 mgr.handle_post_download_completion(merged_item).await;
                             }
                         }
-                        Err(e) if e.downcast_ref::<HtmlPageDetected>().is_some() => {
+                        Err(e) if !cancel.is_stopped() && e.downcast_ref::<HtmlPageDetected>().is_some() => {
                             let indirect_res =
                                 resolve_indirect_http_url(&client, &item.url, &item.headers).await;
 
@@ -1382,7 +1513,9 @@ impl DownloadManager {
                                                 .unwrap_or(clean);
                                         }
                                     }
-                                    mgr.replace_item(resolved_item.clone());
+                                    if mgr.is_task_current_and_active(id, generation) {
+                                        mgr.replace_item(resolved_item.clone());
+                                    }
                                     let direct_res = run_http_download_with_options_and_resolver(
                                         client,
                                         resolved_item,
@@ -1394,48 +1527,45 @@ impl DownloadManager {
                                         on_prog,
                                     )
                                     .await;
-                                    mgr.cancel_handles.write().remove(&id);
-                                    match direct_res {
-                                        Ok(finished_item) => {
-                                            let is_done =
-                                                finished_item.status == DownloadStatus::Completed;
-                                            let merged_item = mgr.replace_item(finished_item);
-                                            if is_done {
-                                                mgr.handle_post_download_completion(merged_item)
-                                                    .await;
-                                            }
-                                        }
-                                        Err(err) => mgr.mark_failed(id, err.to_string()),
+                                    if let Some(merged_item) =
+                                        mgr.complete_task_result(id, generation, &cancel, direct_res)
+                                    {
+                                        mgr.handle_post_download_completion(merged_item).await;
                                     }
+                                    mgr.persist_now();
+                                    mgr.pump_queue();
                                     return;
                                 }
                                 Err(cf_err) => {
-                                    mgr.cancel_handles.write().remove(&id);
-                                    mgr.mark_failed(id, cf_err.to_string());
+                                    mgr.complete_task_result(id, generation, &cancel, Err(cf_err));
+                                    mgr.persist_now();
+                                    mgr.pump_queue();
                                     return;
                                 }
                                 Ok(None) => {}
                             }
 
                             let tools = detect_media_tools(&mgr.settings.read());
-                            let media_probe = if let Some(ref yt_dlp) = tools.yt_dlp_path {
-                                probe_single_media_url(yt_dlp, &item.url, &item.headers)
-                                    .await
-                                    .ok()
-                                    .filter(|p| !p.formats.is_empty() || !p.title.is_empty())
+                            let media_probe = if !cancel.is_stopped() {
+                                if let Some(ref yt_dlp) = tools.yt_dlp_path {
+                                    probe_single_media_url(yt_dlp, &item.url, &item.headers)
+                                        .await
+                                        .ok()
+                                        .filter(|p| !p.formats.is_empty() || !p.title.is_empty())
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             };
 
                             if cancel.is_stopped() {
-                                mgr.cancel_handles.write().remove(&id);
-                                if cancel.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                                    mgr.downloads.write().retain(|d| d.id != id);
-                                } else if let Some(slot) = mgr.downloads.write().iter_mut().find(|d| d.id == id) {
-                                    slot.status = DownloadStatus::Paused;
-                                    slot.speed_bps = 0;
-                                    slot.eta_seconds = None;
-                                }
+                                mgr.complete_task_result(
+                                    id,
+                                    generation,
+                                    &cancel,
+                                    Err(anyhow!("Download interrompido")),
+                                );
                             } else if let Some(probe) = media_probe {
                                 let mut media_item = item.clone();
                                 media_item.kind = DownloadKind::Media;
@@ -1472,7 +1602,9 @@ impl DownloadManager {
                                     embed_subtitles: false,
                                     extractor_used: "yt-dlp".into(),
                                 });
-                                mgr.replace_item(media_item.clone());
+                                if mgr.is_task_current_and_active(id, generation) {
+                                    mgr.replace_item(media_item.clone());
+                                }
 
                                 let mgr_cb = mgr.clone();
                                 let media_res = run_media_download_with_resolver(
@@ -1483,33 +1615,30 @@ impl DownloadManager {
                                     cancel.clone(),
                                     Some(resolve_dest),
                                     move |status, filename, file_path, downloaded, total, speed, eta| {
-                                        mgr_cb.apply_progress_snapshot(ProgressSnapshot {
-                                            id,
-                                            status,
-                                            filename,
-                                            file_path,
-                                            category: None,
-                                            total_bytes: total,
-                                            downloaded_bytes: downloaded,
-                                            speed_bps: speed,
-                                            eta_seconds: eta,
-                                            supports_ranges: None,
-                                            segments: None,
-                                            etag: None,
-                                            last_modified: None,
-                                            checksum_verified: None,
-                                        });
+                                        mgr_cb.apply_progress_snapshot_for_gen(
+                                            ProgressSnapshot {
+                                                id,
+                                                status,
+                                                filename,
+                                                file_path,
+                                                category: None,
+                                                total_bytes: total,
+                                                downloaded_bytes: downloaded,
+                                                speed_bps: speed,
+                                                eta_seconds: eta,
+                                                supports_ranges: None,
+                                                segments: None,
+                                                etag: None,
+                                                last_modified: None,
+                                                checksum_verified: None,
+                                            },
+                                            generation,
+                                        );
                                     },
                                 )
                                 .await;
 
-                                mgr.cancel_handles.write().remove(&id);
-                                match media_res {
-                                    Ok(finished_item) => {
-                                        mgr.replace_item(finished_item);
-                                    }
-                                    Err(err) => mgr.mark_failed(id, err.to_string()),
-                                }
+                                mgr.complete_task_result(id, generation, &cancel, media_res);
                             } else {
                                 let fallback_res = run_http_download_with_options_and_resolver(
                                     client,
@@ -1522,22 +1651,15 @@ impl DownloadManager {
                                     on_prog,
                                 )
                                 .await;
-                                mgr.cancel_handles.write().remove(&id);
-                                match fallback_res {
-                                    Ok(finished_item) => {
-                                        let is_done = finished_item.status == DownloadStatus::Completed;
-                                        let merged_item = mgr.replace_item(finished_item);
-                                        if is_done {
-                                            mgr.handle_post_download_completion(merged_item).await;
-                                        }
-                                    }
-                                    Err(err) => mgr.mark_failed(id, err.to_string()),
+                                if let Some(merged_item) =
+                                    mgr.complete_task_result(id, generation, &cancel, fallback_res)
+                                {
+                                    mgr.handle_post_download_completion(merged_item).await;
                                 }
                             }
                         }
                         Err(e) => {
-                            mgr.cancel_handles.write().remove(&id);
-                            mgr.mark_failed(id, e.to_string());
+                            mgr.complete_task_result(id, generation, &cancel, Err(e));
                         }
                     }
                 }
@@ -1548,6 +1670,9 @@ impl DownloadManager {
                     let mgr_res = mgr.clone();
                     let resolve_dest: DestinationResolver = Arc::new(
                         move |dl_id, dir, desired_name, keep_own_part| {
+                            if !mgr_res.is_task_current_and_active(dl_id, generation) {
+                                return dir.join(desired_name);
+                            }
                             mgr_res.reserve_destination_for_item(
                                 dl_id,
                                 dir,
@@ -1565,38 +1690,33 @@ impl DownloadManager {
                         cancel.clone(),
                         Some(resolve_dest),
                         move |status, filename, file_path, downloaded, total, speed, eta| {
-                            mgr_cb.apply_progress_snapshot(ProgressSnapshot {
-                                id,
-                                status,
-                                filename,
-                                file_path,
-                                category: None,
-                                total_bytes: total,
-                                downloaded_bytes: downloaded,
-                                speed_bps: speed,
-                                eta_seconds: eta,
-                                supports_ranges: None,
-                                segments: None,
-                                etag: None,
-                                last_modified: None,
-                                checksum_verified: None,
-                            });
+                            mgr_cb.apply_progress_snapshot_for_gen(
+                                ProgressSnapshot {
+                                    id,
+                                    status,
+                                    filename,
+                                    file_path,
+                                    category: None,
+                                    total_bytes: total,
+                                    downloaded_bytes: downloaded,
+                                    speed_bps: speed,
+                                    eta_seconds: eta,
+                                    supports_ranges: None,
+                                    segments: None,
+                                    etag: None,
+                                    last_modified: None,
+                                    checksum_verified: None,
+                                },
+                                generation,
+                            );
                         },
                     )
                     .await;
 
-                    mgr.cancel_handles.write().remove(&id);
-                    match res {
-                        Ok(finished_item) => {
-                            mgr.replace_item(finished_item);
-                        }
-                        Err(e) => {
-                            mgr.mark_failed(id, e.to_string());
-                        }
-                    }
+                    mgr.complete_task_result(id, generation, &cancel, res);
                 }
                 DownloadKind::Torrent => {
-                    mgr.cancel_handles.write().remove(&id);
+                    mgr.finish_task_handle(id, generation);
                 }
             }
             mgr.persist_now();
@@ -1604,10 +1724,23 @@ impl DownloadManager {
         });
     }
 
+    fn apply_progress_snapshot_for_gen(&self, snap: ProgressSnapshot, generation: u64) {
+        if !self.is_task_current_and_active(snap.id, generation) {
+            return;
+        }
+        self.apply_progress_snapshot(snap);
+    }
+
     fn apply_progress_snapshot(&self, snap: ProgressSnapshot) {
         let mut dls = self.downloads.write();
         if let Some(item) = dls.iter_mut().find(|d| d.id == snap.id) {
+            if snap.status.is_none() && !item.status.is_active() {
+                return;
+            }
             if let Some(st) = snap.status {
+                if !item.status.is_active() && item.status != DownloadStatus::Queued {
+                    return;
+                }
                 item.status = st;
             }
             if let Some(name) = snap.filename {
@@ -2254,13 +2387,19 @@ impl DownloadManager {
     }
 
     pub fn pause_download(&self, id: DownloadId) {
-        if let Some(cancel) = self.cancel_handles.read().get(&id) {
-            cancel.pause();
+        if let Some(entry) = self.cancel_handles.read().get(&id) {
+            entry.cancel.pause();
         }
         let kind = {
             let mut dls = self.downloads.write();
             if let Some(d) = dls.iter_mut().find(|x| x.id == id) {
-                if matches!(d.status, DownloadStatus::Queued | DownloadStatus::Probing) {
+                if matches!(
+                    d.status,
+                    DownloadStatus::Queued
+                        | DownloadStatus::Probing
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Merging
+                ) {
                     d.status = DownloadStatus::Paused;
                 }
                 d.speed_bps = 0;
@@ -2375,11 +2514,11 @@ impl DownloadManager {
     pub fn remove_download(&self, id: DownloadId, delete_disk_file: bool) {
         let was_active = {
             let handles = self.cancel_handles.read();
-            if let Some(cancel) = handles.get(&id) {
+            if let Some(entry) = handles.get(&id) {
                 if delete_disk_file {
-                    cancel.delete_on_cancel.store(true, Ordering::SeqCst);
+                    entry.cancel.delete_on_cancel.store(true, Ordering::SeqCst);
                 }
-                cancel.cancel();
+                entry.cancel.cancel();
                 true
             } else {
                 false
@@ -3592,5 +3731,189 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mk_http_download(name: &str, status: DownloadStatus) -> DownloadItem {
+        DownloadItem {
+            id: Uuid::new_v4(),
+            package_id: None,
+            part_index: None,
+            part_total: None,
+            kind: DownloadKind::Http,
+            status,
+            url: format!("https://example.com/{name}"),
+            filename: name.into(),
+            save_dir: PathBuf::from("."),
+            file_path: PathBuf::from(name),
+            category: FileCategory::Other,
+            total_bytes: Some(1000),
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            speed_bps: 0,
+            upload_speed_bps: 0,
+            eta_seconds: None,
+            connections: 4,
+            supports_ranges: true,
+            segments: Vec::new(),
+            etag: None,
+            last_modified: None,
+            headers: HashMap::new(),
+            checksum_expected: None,
+            checksum_verified: None,
+            media_info: None,
+            torrent_info: None,
+            auto_extract: false,
+            extractor_override: None,
+            extract_password: None,
+            extracted_to: None,
+            extraction_status: None,
+            extraction_progress: None,
+            created_at: Utc::now(),
+            completed_at: None,
+            error: None,
+            priority: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn start_download_task_ignores_duplicate_while_active() {
+        let mgr = DownloadManager::new(tokio::runtime::Handle::current());
+        let item = mk_http_download("dup.bin", DownloadStatus::Queued);
+        let id = item.id;
+        *mgr.downloads.write() = vec![item];
+
+        let existing_cancel = Arc::new(DownloadCancelHandle::new());
+        mgr.cancel_handles.write().insert(
+            id,
+            ActiveTaskHandle {
+                generation: 99,
+                cancel: existing_cancel,
+            },
+        );
+
+        mgr.start_download_task(id);
+
+        assert_eq!(mgr.cancel_handles.read().get(&id).unwrap().generation, 99);
+        assert_eq!(mgr.downloads.read()[0].status, DownloadStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_snapshot_and_completion_are_ignored() {
+        let mgr = DownloadManager::new(tokio::runtime::Handle::current());
+        let mut item = mk_http_download("gen.bin", DownloadStatus::Downloading);
+        item.downloaded_bytes = 500;
+        let id = item.id;
+        *mgr.downloads.write() = vec![item.clone()];
+
+        let active_cancel = Arc::new(DownloadCancelHandle::new());
+        mgr.cancel_handles.write().insert(
+            id,
+            ActiveTaskHandle {
+                generation: 2,
+                cancel: active_cancel,
+            },
+        );
+
+        mgr.apply_progress_snapshot_for_gen(
+            ProgressSnapshot {
+                id,
+                status: Some(DownloadStatus::Paused),
+                filename: None,
+                file_path: None,
+                category: None,
+                total_bytes: None,
+                downloaded_bytes: 999,
+                speed_bps: 0,
+                eta_seconds: None,
+                supports_ranges: None,
+                segments: None,
+                etag: None,
+                last_modified: None,
+                checksum_verified: None,
+            },
+            1,
+        );
+        assert_eq!(mgr.downloads.read()[0].status, DownloadStatus::Downloading);
+        assert_eq!(mgr.downloads.read()[0].downloaded_bytes, 500);
+
+        let stale_cancel = DownloadCancelHandle::new();
+        let mut stale_finished = item.clone();
+        stale_finished.status = DownloadStatus::Completed;
+        stale_finished.downloaded_bytes = 1000;
+        assert!(
+            mgr.complete_task_result(id, 1, &stale_cancel, Ok(stale_finished))
+                .is_none()
+        );
+        assert!(
+            mgr.complete_task_result(id, 1, &stale_cancel, Err(anyhow!("stale fail")))
+                .is_none()
+        );
+        assert_eq!(mgr.cancel_handles.read().get(&id).unwrap().generation, 2);
+        assert_eq!(mgr.downloads.read()[0].status, DownloadStatus::Downloading);
+        assert_eq!(mgr.downloads.read()[0].downloaded_bytes, 500);
+        assert_eq!(mgr.downloads.read()[0].error, None);
+
+        mgr.apply_progress_snapshot_for_gen(
+            ProgressSnapshot {
+                id,
+                status: None,
+                filename: None,
+                file_path: None,
+                category: None,
+                total_bytes: None,
+                downloaded_bytes: 750,
+                speed_bps: 123,
+                eta_seconds: None,
+                supports_ranges: None,
+                segments: None,
+                etag: None,
+                last_modified: None,
+                checksum_verified: None,
+            },
+            2,
+        );
+        assert_eq!(mgr.downloads.read()[0].downloaded_bytes, 750);
+    }
+
+    #[tokio::test]
+    async fn fast_pause_then_resume_preserves_queued_when_old_task_exits() {
+        let mgr = DownloadManager::new(tokio::runtime::Handle::current());
+        {
+            let mut s = mgr.settings.write();
+            s.max_concurrent_downloads = 1;
+        }
+        let mut item = mk_http_download("fast_toggle.bin", DownloadStatus::Downloading);
+        item.downloaded_bytes = 128;
+        let id = item.id;
+        *mgr.downloads.write() = vec![item.clone()];
+
+        let cancel_1 = Arc::new(DownloadCancelHandle::new());
+        mgr.cancel_handles.write().insert(
+            id,
+            ActiveTaskHandle {
+                generation: 1,
+                cancel: cancel_1.clone(),
+            },
+        );
+
+        mgr.pause_download(id);
+        assert_eq!(mgr.downloads.read()[0].status, DownloadStatus::Paused);
+        assert!(cancel_1.paused.load(Ordering::SeqCst));
+
+        mgr.resume_download(id);
+        assert_eq!(mgr.downloads.read()[0].status, DownloadStatus::Queued);
+        assert_eq!(mgr.cancel_handles.read().get(&id).unwrap().generation, 1);
+
+        let mut paused_result = item.clone();
+        paused_result.status = DownloadStatus::Paused;
+        paused_result.downloaded_bytes = 256;
+        assert!(
+            mgr.complete_task_result(id, 1, &cancel_1, Ok(paused_result))
+                .is_none()
+        );
+
+        assert!(!mgr.cancel_handles.read().contains_key(&id));
+        assert_eq!(mgr.downloads.read()[0].status, DownloadStatus::Queued);
+        assert_eq!(mgr.downloads.read()[0].downloaded_bytes, 256);
     }
 }

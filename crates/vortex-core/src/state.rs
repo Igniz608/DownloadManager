@@ -1,7 +1,10 @@
-use crate::model::{AppSettings, DownloadItem, DownloadPackage};
+use crate::model::{AppSettings, DownloadItem, DownloadKind, DownloadPackage, DownloadStatus};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static STATE_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedState {
@@ -75,18 +78,45 @@ pub fn save_settings(settings: &AppSettings) -> Result<()> {
     Ok(())
 }
 
+pub fn recover_interrupted_downloads(parsed: &mut PersistedState) {
+    for item in &mut parsed.downloads {
+        match item.status {
+            DownloadStatus::Probing | DownloadStatus::Downloading | DownloadStatus::Merging => {
+                if item.kind != DownloadKind::Torrent {
+                    item.status = DownloadStatus::Queued;
+                } else {
+                    item.status = DownloadStatus::Paused;
+                }
+                item.speed_bps = 0;
+                item.upload_speed_bps = 0;
+                item.eta_seconds = None;
+            }
+            DownloadStatus::Extracting => {
+                item.status = DownloadStatus::Completed;
+                item.speed_bps = 0;
+                item.upload_speed_bps = 0;
+                item.eta_seconds = None;
+                if item.extraction_status.is_none() {
+                    item.extraction_status =
+                        Some("Extração interrompida ao fechar — clique em Extrair".to_string());
+                }
+            }
+            DownloadStatus::Seeding => {
+                item.status = DownloadStatus::Paused;
+                item.speed_bps = 0;
+                item.upload_speed_bps = 0;
+                item.eta_seconds = None;
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn load_state() -> PersistedState {
     let path = state_path();
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(mut parsed) = serde_json::from_str::<PersistedState>(&raw) {
-            for item in &mut parsed.downloads {
-                if item.status.is_active() {
-                    item.status = crate::model::DownloadStatus::Paused;
-                    item.speed_bps = 0;
-                    item.upload_speed_bps = 0;
-                    item.eta_seconds = None;
-                }
-            }
+            recover_interrupted_downloads(&mut parsed);
             return parsed;
         }
     }
@@ -94,6 +124,7 @@ pub fn load_state() -> PersistedState {
 }
 
 pub fn save_state(state: &PersistedState) -> Result<()> {
+    let _guard = STATE_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = app_data_dir();
     std::fs::create_dir_all(&dir)?;
     let path = state_path();
@@ -126,5 +157,68 @@ mod tests {
         assert_eq!(portable_root_from_exe(&fake_exe), Some(base.clone()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recover_interrupted_downloads_requeues_active_http_and_keeps_manual_pause() {
+        let mk_item = |kind: DownloadKind, status: DownloadStatus| DownloadItem {
+            id: uuid::Uuid::new_v4(),
+            package_id: None,
+            part_index: None,
+            part_total: None,
+            kind,
+            status,
+            url: "https://example.com/file.rar".into(),
+            filename: "file.rar".into(),
+            save_dir: PathBuf::from("."),
+            file_path: PathBuf::from("file.rar"),
+            category: crate::model::FileCategory::Archive,
+            total_bytes: Some(1000),
+            downloaded_bytes: 500,
+            uploaded_bytes: 0,
+            speed_bps: 1234,
+            upload_speed_bps: 99,
+            eta_seconds: Some(5),
+            connections: 4,
+            supports_ranges: true,
+            segments: Vec::new(),
+            etag: None,
+            last_modified: None,
+            headers: Default::default(),
+            checksum_expected: None,
+            checksum_verified: None,
+            media_info: None,
+            torrent_info: None,
+            auto_extract: false,
+            extractor_override: None,
+            extract_password: None,
+            extracted_to: None,
+            extraction_status: None,
+            extraction_progress: None,
+            created_at: chrono::Utc::now(),
+            completed_at: None,
+            error: None,
+            priority: 0,
+        };
+
+        let mut state = PersistedState {
+            downloads: vec![
+                mk_item(DownloadKind::Http, DownloadStatus::Downloading),
+                mk_item(DownloadKind::Http, DownloadStatus::Paused),
+                mk_item(DownloadKind::Http, DownloadStatus::Extracting),
+                mk_item(DownloadKind::Torrent, DownloadStatus::Downloading),
+            ],
+            packages: Vec::new(),
+        };
+
+        recover_interrupted_downloads(&mut state);
+
+        assert_eq!(state.downloads[0].status, DownloadStatus::Queued);
+        assert_eq!(state.downloads[0].speed_bps, 0);
+        assert_eq!(state.downloads[0].eta_seconds, None);
+        assert_eq!(state.downloads[1].status, DownloadStatus::Paused);
+        assert_eq!(state.downloads[2].status, DownloadStatus::Completed);
+        assert!(state.downloads[2].extraction_status.is_some());
+        assert_eq!(state.downloads[3].status, DownloadStatus::Paused);
     }
 }

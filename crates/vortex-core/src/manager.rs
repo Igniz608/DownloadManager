@@ -39,7 +39,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -88,6 +88,8 @@ pub struct DownloadManager {
     grabber_probe_count: Arc<AtomicUsize>,
     focus_grabber_requested: Arc<AtomicBool>,
     repaint_cb: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    last_progress_repaint_ms: AtomicU64,
+    epoch: std::time::Instant,
     pub speed_history: Arc<RwLock<VecDeque<SpeedSample>>>,
     pub notifications: Arc<RwLock<VecDeque<NoticeEntry>>>,
     pub pending_password_prompts: Arc<RwLock<Vec<PasswordPromptRequest>>>,
@@ -97,6 +99,10 @@ pub struct DownloadManager {
     limiter: BandwidthLimiter,
     cancel_handles: Arc<RwLock<HashMap<DownloadId, ActiveTaskHandle>>>,
     next_task_gen: AtomicU64,
+    #[cfg_attr(test, allow(dead_code))]
+    persist_dirty: AtomicBool,
+    #[cfg_attr(test, allow(dead_code))]
+    persist_notify: Arc<Notify>,
     torrent_engine: Arc<AsyncMutex<Option<Arc<TorrentEngine>>>>,
     runtime: tokio::runtime::Handle,
 }
@@ -144,6 +150,8 @@ impl DownloadManager {
             grabber_probe_count: Arc::new(AtomicUsize::new(0)),
             focus_grabber_requested: Arc::new(AtomicBool::new(false)),
             repaint_cb: Arc::new(RwLock::new(None)),
+            last_progress_repaint_ms: AtomicU64::new(0),
+            epoch: std::time::Instant::now(),
             speed_history: Arc::new(RwLock::new(hist)),
             notifications: Arc::new(RwLock::new(VecDeque::with_capacity(20))),
             pending_password_prompts: Arc::new(RwLock::new(Vec::new())),
@@ -153,6 +161,8 @@ impl DownloadManager {
             limiter,
             cancel_handles: Arc::new(RwLock::new(HashMap::new())),
             next_task_gen: AtomicU64::new(1),
+            persist_dirty: AtomicBool::new(false),
+            persist_notify: Arc::new(Notify::new()),
             torrent_engine: Arc::new(AsyncMutex::new(None)),
             runtime,
         });
@@ -231,11 +241,20 @@ impl DownloadManager {
     fn persist_now(&self) {
         #[cfg(not(test))]
         {
+            self.persist_dirty.store(false, Ordering::SeqCst);
             let state = PersistedState {
                 downloads: self.downloads.read().clone(),
                 packages: self.packages.read().clone(),
             };
             let _ = save_state(&state);
+        }
+    }
+
+    fn schedule_persist(&self) {
+        #[cfg(not(test))]
+        {
+            self.persist_dirty.store(true, Ordering::Release);
+            self.persist_notify.notify_one();
         }
     }
 
@@ -256,6 +275,29 @@ impl DownloadManager {
     }
 
     fn spawn_background_loops(self: &Arc<Self>) {
+        // 0. Coalesced non-blocking state persistence loop
+        #[cfg(not(test))]
+        {
+            let mgr = self.clone();
+            self.runtime.spawn(async move {
+                loop {
+                    mgr.persist_notify.notified().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    if !mgr.persist_dirty.swap(false, Ordering::AcqRel) {
+                        continue;
+                    }
+                    let state = PersistedState {
+                        downloads: mgr.downloads.read().clone(),
+                        packages: mgr.packages.read().clone(),
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = save_state(&state);
+                    })
+                    .await;
+                }
+            });
+        }
+
         // 1. Speed history + Torrent polling + Queue scheduler (every 500ms)
         let mgr = self.clone();
         self.runtime.spawn(async move {
@@ -350,11 +392,11 @@ impl DownloadManager {
                 let status_changed = last_status_sig != Some(status_sig);
                 if status_changed {
                     last_status_sig = Some(status_sig);
-                    mgr.persist_now();
+                    mgr.schedule_persist();
                     mgr.request_ui_repaint();
                 } else if (status_sig.0 > 0 && tick_count % 3 == 0) || tick_count % 20 == 0 {
                     // Save every 1.5s while downloads are active so forced closes lose minimal progress
-                    mgr.persist_now();
+                    mgr.schedule_persist();
                 }
             }
         });
@@ -473,7 +515,8 @@ impl DownloadManager {
 
             dls.insert(0, item);
         }
-        self.persist_now();
+        self.schedule_persist();
+        self.request_ui_repaint();
         self.pump_queue();
         Ok(id)
     }
@@ -576,7 +619,8 @@ impl DownloadManager {
 
             dls.insert(0, item);
         }
-        self.persist_now();
+        self.schedule_persist();
+        self.request_ui_repaint();
         self.pump_queue();
         Ok(id)
     }
@@ -1307,7 +1351,8 @@ impl DownloadManager {
             }
         }
 
-        self.persist_now();
+        self.schedule_persist();
+        self.request_ui_repaint();
         self.pump_queue();
         added_count
     }
@@ -1423,6 +1468,7 @@ impl DownloadManager {
             );
             (d.clone(), generation, cancel)
         };
+        self.request_ui_repaint();
 
         let mgr = self.clone();
         self.runtime.spawn(async move {
@@ -1471,8 +1517,10 @@ impl DownloadManager {
                             }
                         }
                         Err(e) if !cancel.is_stopped() && e.downcast_ref::<HtmlPageDetected>().is_some() => {
-                            let indirect_res =
-                                resolve_indirect_http_url(&client, &item.url, &item.headers).await;
+                            let indirect_res = tokio::select! {
+                                res = resolve_indirect_http_url(&client, &item.url, &item.headers) => res,
+                                _ = cancel.notify.notified() => Ok(None),
+                            };
 
                             match indirect_res {
                                 Ok(Some(resolved)) => {
@@ -1532,13 +1580,15 @@ impl DownloadManager {
                                     {
                                         mgr.handle_post_download_completion(merged_item).await;
                                     }
-                                    mgr.persist_now();
+                                    mgr.schedule_persist();
+                                    mgr.request_ui_repaint();
                                     mgr.pump_queue();
                                     return;
                                 }
                                 Err(cf_err) => {
                                     mgr.complete_task_result(id, generation, &cancel, Err(cf_err));
-                                    mgr.persist_now();
+                                    mgr.schedule_persist();
+                                    mgr.request_ui_repaint();
                                     mgr.pump_queue();
                                     return;
                                 }
@@ -1719,7 +1769,8 @@ impl DownloadManager {
                     mgr.finish_task_handle(id, generation);
                 }
             }
-            mgr.persist_now();
+            mgr.schedule_persist();
+            mgr.request_ui_repaint();
             mgr.pump_queue();
         });
     }
@@ -1732,46 +1783,64 @@ impl DownloadManager {
     }
 
     fn apply_progress_snapshot(&self, snap: ProgressSnapshot) {
-        let mut dls = self.downloads.write();
-        if let Some(item) = dls.iter_mut().find(|d| d.id == snap.id) {
-            if snap.status.is_none() && !item.status.is_active() {
-                return;
-            }
-            if let Some(st) = snap.status {
-                if !item.status.is_active() && item.status != DownloadStatus::Queued {
+        let mut updated = false;
+        let has_status = snap.status.is_some();
+        {
+            let mut dls = self.downloads.write();
+            if let Some(item) = dls.iter_mut().find(|d| d.id == snap.id) {
+                if snap.status.is_none() && !item.status.is_active() {
                     return;
                 }
-                item.status = st;
+                if let Some(st) = snap.status {
+                    if !item.status.is_active() && item.status != DownloadStatus::Queued {
+                        return;
+                    }
+                    item.status = st;
+                }
+                if let Some(name) = snap.filename {
+                    item.filename = name;
+                }
+                if let Some(fp) = snap.file_path {
+                    item.file_path = fp;
+                }
+                if let Some(cat) = snap.category {
+                    item.category = cat;
+                }
+                if snap.total_bytes.is_some() {
+                    item.total_bytes = snap.total_bytes;
+                }
+                item.downloaded_bytes = snap.downloaded_bytes;
+                item.speed_bps = snap.speed_bps;
+                item.eta_seconds = snap.eta_seconds;
+                if let Some(sr) = snap.supports_ranges {
+                    item.supports_ranges = sr;
+                }
+                if let Some(segs) = snap.segments {
+                    item.segments = segs;
+                }
+                if snap.etag.is_some() {
+                    item.etag = snap.etag;
+                }
+                if snap.last_modified.is_some() {
+                    item.last_modified = snap.last_modified;
+                }
+                if snap.checksum_verified.is_some() {
+                    item.checksum_verified = snap.checksum_verified;
+                }
+                updated = true;
             }
-            if let Some(name) = snap.filename {
-                item.filename = name;
-            }
-            if let Some(fp) = snap.file_path {
-                item.file_path = fp;
-            }
-            if let Some(cat) = snap.category {
-                item.category = cat;
-            }
-            if snap.total_bytes.is_some() {
-                item.total_bytes = snap.total_bytes;
-            }
-            item.downloaded_bytes = snap.downloaded_bytes;
-            item.speed_bps = snap.speed_bps;
-            item.eta_seconds = snap.eta_seconds;
-            if let Some(sr) = snap.supports_ranges {
-                item.supports_ranges = sr;
-            }
-            if let Some(segs) = snap.segments {
-                item.segments = segs;
-            }
-            if snap.etag.is_some() {
-                item.etag = snap.etag;
-            }
-            if snap.last_modified.is_some() {
-                item.last_modified = snap.last_modified;
-            }
-            if snap.checksum_verified.is_some() {
-                item.checksum_verified = snap.checksum_verified;
+        }
+        if updated {
+            let now_ms = self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let last = self.last_progress_repaint_ms.load(Ordering::Relaxed);
+            if has_status || now_ms.saturating_sub(last) >= 80 {
+                if self
+                    .last_progress_repaint_ms
+                    .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    self.request_ui_repaint();
+                }
             }
         }
     }
@@ -2417,7 +2486,8 @@ impl DownloadManager {
                 }
             });
         }
-        self.persist_now();
+        self.schedule_persist();
+        self.request_ui_repaint();
     }
 
     pub fn resume_download(self: &Arc<Self>, id: DownloadId) {
@@ -2465,7 +2535,8 @@ impl DownloadManager {
         } else {
             self.pump_queue();
         }
-        self.persist_now();
+        self.schedule_persist();
+        self.request_ui_repaint();
     }
 
     pub fn pause_all(&self) {
@@ -2506,7 +2577,8 @@ impl DownloadManager {
             item.priority = next;
             next
         };
-        self.persist_now();
+        self.schedule_persist();
+        self.request_ui_repaint();
         self.pump_queue();
         Some(updated)
     }
@@ -2570,17 +2642,17 @@ impl DownloadManager {
                     let cancel_handles = self.cancel_handles.clone();
                     let item_clone = item.clone();
                     self.runtime.spawn(async move {
-                        for _ in 0..100 {
+                        for _ in 0..250 {
                             if !cancel_handles.read().contains_key(&id) {
                                 break;
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                         }
                         for attempt in 0..6 {
                             if delete_non_torrent_files_from_disk(&item_clone) || attempt == 5 {
                                 break;
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
                         }
                     });
                 }
@@ -2594,7 +2666,8 @@ impl DownloadManager {
             }
             pkgs.retain(|p| !p.item_ids.is_empty());
         }
-        self.persist_now();
+        self.schedule_persist();
+        self.request_ui_repaint();
     }
 
     pub fn remove_package(&self, pkg_id: PackageId, delete_disk_files: bool) {
@@ -2612,7 +2685,8 @@ impl DownloadManager {
             .write()
             .retain(|p| p.id != pkg_id);
         self.packages.write().retain(|p| p.id != pkg_id);
-        self.persist_now();
+        self.schedule_persist();
+        self.request_ui_repaint();
     }
 
     pub fn set_torrent_files(self: &Arc<Self>, id: DownloadId, included: HashSet<usize>) {
@@ -3077,6 +3151,18 @@ fn delete_non_torrent_files_from_disk(item: &DownloadItem) -> bool {
         let ytdl = PathBuf::from(format!("{}.ytdl", item.file_path.display()));
         all_ok &= try_remove_file_if_present(&yt_part);
         all_ok &= try_remove_file_if_present(&ytdl);
+        crate::media_engine::cleanup_direct_media_temp_files(&item.save_dir, item.id);
+        let media_id = crate::media_engine::extract_bracket_id(&item.file_path)
+            .or_else(|| crate::media_engine::extract_url_media_id(&item.url));
+        let stem_hint = item
+            .file_path
+            .file_stem()
+            .and_then(|s| s.to_str());
+        crate::media_engine::cleanup_ytdlp_part_files_for_media(
+            &item.save_dir,
+            media_id.as_deref(),
+            stem_hint,
+        );
     }
     all_ok
 }

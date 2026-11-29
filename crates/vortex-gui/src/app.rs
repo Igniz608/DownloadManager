@@ -578,7 +578,7 @@ impl eframe::App for VortexApp {
         }
 
         let (active_count, _, _) = self.tray_counts();
-        let repaint_ms = if active_count > 0 { 150 } else { 500 };
+        let repaint_ms = if active_count > 0 { 100 } else { 500 };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
 

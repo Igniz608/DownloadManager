@@ -11,7 +11,7 @@ use crate::http_engine::{
 use crate::media_engine::{
     MediaToolsStatus, compress_video_file, detect_media_tools, detect_media_url,
     install_ffmpeg_essentials, install_yt_dlp, plan_video_compression, probe_media_url,
-    probe_single_media_url, probe_video_file, run_media_download_with_resolver,
+    probe_single_media_url_cancellable, probe_video_file, run_media_download_with_resolver,
     unique_compressed_output_path,
 };
 use crate::model::{
@@ -1598,10 +1598,15 @@ impl DownloadManager {
                             let tools = detect_media_tools(&mgr.settings.read());
                             let media_probe = if !cancel.is_stopped() {
                                 if let Some(ref yt_dlp) = tools.yt_dlp_path {
-                                    probe_single_media_url(yt_dlp, &item.url, &item.headers)
-                                        .await
-                                        .ok()
-                                        .filter(|p| !p.formats.is_empty() || !p.title.is_empty())
+                                    probe_single_media_url_cancellable(
+                                        yt_dlp,
+                                        &item.url,
+                                        &item.headers,
+                                        &cancel,
+                                    )
+                                    .await
+                                    .ok()
+                                    .filter(|p| !p.formats.is_empty() || !p.title.is_empty())
                                 } else {
                                     None
                                 }
@@ -2648,11 +2653,11 @@ impl DownloadManager {
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                         }
-                        for attempt in 0..6 {
-                            if delete_non_torrent_files_from_disk(&item_clone) || attempt == 5 {
+                        for attempt in 0..15 {
+                            if delete_non_torrent_files_from_disk(&item_clone) || attempt == 14 {
                                 break;
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                         }
                     });
                 }

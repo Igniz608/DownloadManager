@@ -27,6 +27,270 @@ use tokio::process::Command;
 const YTDLP_CONCURRENT_FRAGMENTS: &str = "12";
 const YTDLP_BUFFER_SIZE: &str = "512K";
 
+#[cfg(windows)]
+mod win_job {
+    use core::ffi::c_void;
+
+    type Handle = *mut c_void;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    pub struct JobGuard {
+        handle: Handle,
+    }
+
+    // SAFETY: Windows Job Object handles are kernel handles safe to send/share across threads
+    // when access is synchronized through &mut self / Drop.
+    unsafe impl Send for JobGuard {}
+    unsafe impl Sync for JobGuard {}
+
+    impl JobGuard {
+        pub fn attach(child: &tokio::process::Child) -> Option<Self> {
+            let proc_handle = child.raw_handle()?;
+            let job = unsafe { CreateJobObjectW(core::ptr::null_mut(), core::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const info).cast(),
+                    core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if set_ok == 0 {
+                unsafe {
+                    CloseHandle(job);
+                }
+                return None;
+            }
+            let assigned = unsafe { AssignProcessToJobObject(job, proc_handle) };
+            if assigned == 0 {
+                unsafe {
+                    CloseHandle(job);
+                }
+                return None;
+            }
+            Some(Self { handle: job })
+        }
+
+        pub fn terminate(&self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    TerminateJobObject(self.handle, 1);
+                }
+            }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = core::ptr::null_mut();
+            }
+        }
+    }
+}
+
+struct ManagedChild {
+    child: tokio::process::Child,
+    pid: Option<u32>,
+    exited: bool,
+    #[cfg(windows)]
+    job: Option<win_job::JobGuard>,
+}
+
+impl ManagedChild {
+    fn spawn(mut cmd: Command) -> std::io::Result<Self> {
+        cmd.kill_on_drop(true);
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        #[cfg(windows)]
+        let job = win_job::JobGuard::attach(&child);
+        Ok(Self {
+            child,
+            pid,
+            exited: false,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let res = self.child.wait().await;
+        self.exited = true;
+        res
+    }
+
+    async fn kill_tree(&mut self) {
+        if self.exited {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(ref job) = self.job {
+                job.terminate();
+            } else if let Some(pid) = self.pid {
+                let _ = tokio::task::spawn_blocking(move || {
+                    use std::os::windows::process::CommandExt;
+                    let mut tk = std::process::Command::new("taskkill.exe");
+                    tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(0x0800_0000);
+                    let _ = tk.status();
+                })
+                .await;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = self.pid;
+
+        let _ = self.child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        self.exited = true;
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if !self.exited {
+            #[cfg(windows)]
+            if let Some(ref job) = self.job {
+                job.terminate();
+            }
+        }
+    }
+}
+
+async fn run_cancellable_output(
+    mut cmd: Command,
+    cancel: Option<&Arc<DownloadCancelHandle>>,
+) -> Result<Option<std::process::Output>> {
+    if cancel.is_some_and(|c| c.is_stopped()) {
+        return Ok(None);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut managed = ManagedChild::spawn(cmd)?;
+    let stdout = managed.take_stdout();
+    let stderr = managed.take_stderr();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+        }
+        buf
+    });
+
+    let status = loop {
+        if cancel.is_some_and(|c| c.is_stopped()) {
+            managed.kill_tree().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Ok(None);
+        }
+        match cancel {
+            Some(c) => {
+                tokio::select! {
+                    res = managed.wait() => break res,
+                    _ = c.notify.notified() => {}
+                }
+            }
+            None => break managed.wait().await,
+        }
+    };
+
+    if cancel.is_some_and(|c| c.is_stopped()) {
+        stdout_task.abort();
+        stderr_task.abort();
+        return Ok(None);
+    }
+
+    let status = status?;
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+    Ok(Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
 #[derive(Debug, Default)]
 struct YtdlpSpeedTracker {
     ema_bps: f64,
@@ -592,7 +856,8 @@ async fn run_yt_dlp_probe(
     headers: &HashMap<String, String>,
     include_cookies: bool,
     single_video: bool,
-) -> Result<std::process::Output> {
+    cancel: Option<&Arc<DownloadCancelHandle>>,
+) -> Result<Option<std::process::Output>> {
     let mut cmd = Command::new(yt_dlp_path);
     crate::extractor::configure_silent_command(&mut cmd);
     cmd.env("PYTHONIOENCODING", "utf-8")
@@ -608,7 +873,9 @@ async fn run_yt_dlp_probe(
     }
     append_yt_dlp_headers(&mut cmd, headers, include_cookies);
     cmd.arg(url);
-    cmd.output().await.context("Falha ao executar yt-dlp")
+    run_cancellable_output(cmd, cancel)
+        .await
+        .context("Falha ao executar yt-dlp")
 }
 
 pub async fn probe_media_url(
@@ -616,7 +883,7 @@ pub async fn probe_media_url(
     url: &str,
     headers: &HashMap<String, String>,
 ) -> Result<MediaProbeResult> {
-    probe_media_url_impl(yt_dlp_path, url, headers, false).await
+    probe_media_url_impl(yt_dlp_path, url, headers, false, None).await
 }
 
 pub async fn probe_single_media_url(
@@ -624,7 +891,16 @@ pub async fn probe_single_media_url(
     url: &str,
     headers: &HashMap<String, String>,
 ) -> Result<MediaProbeResult> {
-    probe_media_url_impl(yt_dlp_path, url, headers, true).await
+    probe_media_url_impl(yt_dlp_path, url, headers, true, None).await
+}
+
+pub async fn probe_single_media_url_cancellable(
+    yt_dlp_path: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+    cancel: &Arc<DownloadCancelHandle>,
+) -> Result<MediaProbeResult> {
+    probe_media_url_impl(yt_dlp_path, url, headers, true, Some(cancel)).await
 }
 
 async fn probe_media_url_impl(
@@ -632,11 +908,29 @@ async fn probe_media_url_impl(
     url: &str,
     headers: &HashMap<String, String>,
     single_video: bool,
+    cancel: Option<&Arc<DownloadCancelHandle>>,
 ) -> Result<MediaProbeResult> {
     let include_cookies = !is_youtube_url(url);
-    let mut output = run_yt_dlp_probe(yt_dlp_path, url, headers, include_cookies, single_video).await?;
+    let mut output = match run_yt_dlp_probe(
+        yt_dlp_path,
+        url,
+        headers,
+        include_cookies,
+        single_video,
+        cancel,
+    )
+    .await?
+    {
+        Some(out) => out,
+        None => return Err(anyhow!("Análise de mídia cancelada")),
+    };
     if !output.status.success() && include_cookies && has_cookie_header(headers) {
-        output = run_yt_dlp_probe(yt_dlp_path, url, headers, false, single_video).await?;
+        output = match run_yt_dlp_probe(yt_dlp_path, url, headers, false, single_video, cancel)
+            .await?
+        {
+            Some(out) => out,
+            None => return Err(anyhow!("Análise de mídia cancelada")),
+        };
     }
     if !output.status.success() {
         return Err(anyhow!(
@@ -1139,6 +1433,7 @@ pub(crate) fn cleanup_ytdlp_part_files_for_media(
     let Ok(entries) = std::fs::read_dir(save_dir) else {
         return;
     };
+    let mut pending = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -1161,8 +1456,18 @@ pub(crate) fn cleanup_ytdlp_part_files_for_media(
             .as_deref()
             .is_some_and(|prefix| name.starts_with(prefix));
         if matches_id || matches_stem {
-            let _ = std::fs::remove_file(path);
+            if std::fs::remove_file(&path).is_err() && path.exists() {
+                pending.push(path);
+            }
         }
+    }
+    for attempt in 0..8 {
+        if pending.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        pending.retain(|path| std::fs::remove_file(path).is_err() && path.exists());
+        let _ = attempt;
     }
 }
 
@@ -1201,57 +1506,18 @@ async fn resolve_ytdlp_direct_plan(
         cmd.args(["--add-header", &format!("{k}: {v}")]);
     }
     cmd.arg(&item.url);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().context("Falha ao iniciar yt-dlp -J")?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
-        }
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
-        }
-        buf
-    });
-
-    let status = loop {
-        if cancel.is_stopped() {
-            let _ = child.kill().await;
-            stdout_task.abort();
-            stderr_task.abort();
-            return Ok(None);
-        }
-        tokio::select! {
-            res = child.wait() => break res,
-            _ = cancel.notify.notified() => {}
-        }
-    };
-
-    if cancel.is_stopped() {
-        stdout_task.abort();
-        stderr_task.abort();
-        return Ok(None);
-    }
-    let Ok(st) = status else {
+    let Some(output) = run_cancellable_output(cmd, Some(cancel))
+        .await
+        .context("Falha ao iniciar yt-dlp -J")?
+    else {
         return Ok(None);
     };
-    let out_buf = stdout_task.await.unwrap_or_default();
-    let _err_buf = stderr_task.await.unwrap_or_default();
-    if !st.success() {
+    if !output.status.success() {
         return Ok(None);
     }
 
-    let raw = String::from_utf8_lossy(&out_buf);
+    let raw = String::from_utf8_lossy(&output.stdout);
     Ok(parse_ytdlp_direct_plan(&raw, &item.headers, include_cookies))
 }
 
@@ -1732,52 +1998,58 @@ where
 
         let mut ff_mp4 = Command::new(ffmpeg);
         crate::extractor::configure_silent_command(&mut ff_mp4);
-        let mp4_res = ff_mp4
-            .args([
-                "-y",
-                "-i",
-                &v_path.to_string_lossy(),
-                "-i",
-                &a_path.to_string_lossy(),
-                "-c",
-                "copy",
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-movflags",
-                "+faststart",
-                &tmp_mp4.to_string_lossy(),
-            ])
-            .output()
-            .await;
+        ff_mp4.args([
+            "-y",
+            "-i",
+            &v_path.to_string_lossy(),
+            "-i",
+            &a_path.to_string_lossy(),
+            "-c",
+            "copy",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-movflags",
+            "+faststart",
+            &tmp_mp4.to_string_lossy(),
+        ]);
+        let mp4_res = run_cancellable_output(ff_mp4, Some(cancel)).await;
 
         let (merged_tmp, chosen_final) = match mp4_res {
-            Ok(out) if out.status.success() && tmp_mp4.is_file() => (tmp_mp4, final_path),
+            Ok(None) => {
+                let _ = tokio::fs::remove_file(&tmp_mp4).await;
+                cleanup_direct_media_temp_files(&item.save_dir, item.id);
+                return Ok(DirectMediaOutcome::Completed);
+            }
+            Ok(Some(out)) if out.status.success() && tmp_mp4.is_file() => (tmp_mp4, final_path),
             _ => {
                 let _ = tokio::fs::remove_file(&tmp_mp4).await;
                 let tmp_mkv = direct_media_merged_temp_path(&item.save_dir, item.id, "mkv");
                 let mut ff_mkv = Command::new(ffmpeg);
                 crate::extractor::configure_silent_command(&mut ff_mkv);
-                let mkv_res = ff_mkv
-                    .args([
-                        "-y",
-                        "-i",
-                        &v_path.to_string_lossy(),
-                        "-i",
-                        &a_path.to_string_lossy(),
-                        "-c",
-                        "copy",
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "1:a:0",
-                        &tmp_mkv.to_string_lossy(),
-                    ])
-                    .output()
-                    .await;
+                ff_mkv.args([
+                    "-y",
+                    "-i",
+                    &v_path.to_string_lossy(),
+                    "-i",
+                    &a_path.to_string_lossy(),
+                    "-c",
+                    "copy",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    &tmp_mkv.to_string_lossy(),
+                ]);
+                let mkv_res = run_cancellable_output(ff_mkv, Some(cancel)).await;
                 match mkv_res {
-                    Ok(out) if out.status.success() && tmp_mkv.is_file() => {
+                    Ok(None) => {
+                        let _ = tokio::fs::remove_file(&tmp_mkv).await;
+                        cleanup_direct_media_temp_files(&item.save_dir, item.id);
+                        return Ok(DirectMediaOutcome::Completed);
+                    }
+                    Ok(Some(out)) if out.status.success() && tmp_mkv.is_file() => {
                         let mkv_desired = build_direct_media_filename(
                             plan.title.as_deref(),
                             plan.media_id.as_deref(),
@@ -1952,9 +2224,9 @@ where
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
-    let mut child = cmd.spawn().context("Falha ao iniciar yt-dlp")?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("Sem stdout"))?;
-    let stderr = child.stderr.take().ok_or_else(|| anyhow!("Sem stderr"))?;
+    let mut child = ManagedChild::spawn(cmd).context("Falha ao iniciar yt-dlp")?;
+    let stdout = child.take_stdout().ok_or_else(|| anyhow!("Sem stdout"))?;
+    let stderr = child.take_stderr().ok_or_else(|| anyhow!("Sem stderr"))?;
 
     let stderr_buf = Arc::new(parking_lot::Mutex::new(String::new()));
     let stderr_clone = stderr_buf.clone();
@@ -1987,12 +2259,14 @@ where
     let mut speed_tracker = YtdlpSpeedTracker::new();
     let mut active_downloading = false;
     let mut merging = false;
+    let mut last_ytdlp_progress_line_at: Option<Instant> = None;
+    let mut last_part_poll: Option<(Instant, u64)> = None;
     let mut stall_tick = tokio::time::interval(Duration::from_millis(500));
     stall_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         if cancel.is_stopped() {
-            let _ = child.kill().await;
+            child.kill_tree().await;
             break;
         }
         line_buf.clear();
@@ -2000,35 +2274,92 @@ where
             res = stdout_reader.read_until(b'\n', &mut line_buf) => res?,
             _ = stall_tick.tick() => {
                 if active_downloading && !merging {
-                    if let Some(decayed_bps) = speed_tracker.tick_at(Instant::now()) {
-                        item.speed_bps = decayed_bps;
-                        let eta = item.total_bytes.and_then(|tot| {
-                            if decayed_bps > 0 && tot > item.downloaded_bytes {
-                                Some((tot - item.downloaded_bytes) / decayed_bps)
-                            } else {
-                                None
+                    let using_external_downloader = last_ytdlp_progress_line_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200));
+                    let mut polled_growth = false;
+                    if using_external_downloader {
+                        if let Some(dest) = fallback_path.as_ref() {
+                            let part_path = PathBuf::from(format!("{}.part", dest.display()));
+                            let part_len = tokio::fs::metadata(&part_path)
+                                .await
+                                .map(|m| m.len())
+                                .or_else(|_| {
+                                    std::fs::metadata(dest).map(|m| m.len())
+                                })
+                                .unwrap_or(0);
+                            let total_dl = completed_streams_bytes.saturating_add(part_len);
+                            if total_dl > item.downloaded_bytes {
+                                let now = Instant::now();
+                                let raw_bps = match last_part_poll {
+                                    Some((prev_t, prev_bytes)) if total_dl > prev_bytes => {
+                                        let dt = now.saturating_duration_since(prev_t).as_secs_f64();
+                                        if dt >= 0.1 {
+                                            ((total_dl - prev_bytes) as f64 / dt).round() as u64
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                    _ => 0,
+                                };
+                                last_part_poll = Some((now, total_dl));
+                                item.downloaded_bytes = total_dl;
+                                let smoothed_speed =
+                                    speed_tracker.record_sample_at(now, total_dl, raw_bps);
+                                item.speed_bps = smoothed_speed;
+                                item.eta_seconds = item.total_bytes.and_then(|tot| {
+                                    if smoothed_speed > 0 && tot > item.downloaded_bytes {
+                                        Some((tot - item.downloaded_bytes) / smoothed_speed)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                on_progress(
+                                    Some(DownloadStatus::Downloading),
+                                    None,
+                                    None,
+                                    item.downloaded_bytes,
+                                    item.total_bytes,
+                                    smoothed_speed,
+                                    item.eta_seconds,
+                                );
+                                polled_growth = true;
                             }
-                        });
-                        item.eta_seconds = eta;
-                        on_progress(
-                            Some(DownloadStatus::Downloading),
-                            None,
-                            None,
-                            item.downloaded_bytes,
-                            item.total_bytes,
-                            decayed_bps,
-                            eta,
-                        );
+                        }
+                    }
+                    if !polled_growth {
+                        if let Some(decayed_bps) = speed_tracker.tick_at(Instant::now()) {
+                            item.speed_bps = decayed_bps;
+                            let eta = item.total_bytes.and_then(|tot| {
+                                if decayed_bps > 0 && tot > item.downloaded_bytes {
+                                    Some((tot - item.downloaded_bytes) / decayed_bps)
+                                } else {
+                                    None
+                                }
+                            });
+                            item.eta_seconds = eta;
+                            on_progress(
+                                Some(DownloadStatus::Downloading),
+                                None,
+                                None,
+                                item.downloaded_bytes,
+                                item.total_bytes,
+                                decayed_bps,
+                                eta,
+                            );
+                        }
                     }
                 }
                 continue;
             }
             _ = cancel.notify.notified() => {
-                let _ = child.kill().await;
+                child.kill_tree().await;
                 break;
             }
         };
         if read_res == 0 {
+            if cancel.is_stopped() {
+                child.kill_tree().await;
+            }
             break;
         }
         let line = String::from_utf8_lossy(&line_buf)
@@ -2055,6 +2386,7 @@ where
             let pb = PathBuf::from(dest.trim());
             if !is_ytdlp_intermediate_stream(&pb) || fallback_path.is_none() {
                 fallback_path = Some(pb.clone());
+                item.file_path = pb.clone();
             }
             if let Some(name) = pb.file_name().and_then(|n| n.to_str()) {
                 item.filename = name.to_string();
@@ -2132,6 +2464,7 @@ where
         if let Some((pct, total_est, raw_speed_bps, eta)) = parse_ytdlp_progress(&line) {
             active_downloading = true;
             merging = false;
+            last_ytdlp_progress_line_at = Some(Instant::now());
             if total_est.is_some() {
                 current_stream_total = total_est;
             }
@@ -2167,7 +2500,7 @@ where
     }
 
     if cancel.is_stopped() {
-        let _ = child.wait().await;
+        child.kill_tree().await;
         if cancel.cancelled.load(Ordering::SeqCst)
             && cancel.delete_on_cancel.load(Ordering::SeqCst)
         {
@@ -2176,9 +2509,10 @@ where
                 .and_then(extract_bracket_id)
                 .or_else(|| fallback_path.as_deref().and_then(extract_bracket_id))
                 .or_else(|| extract_url_media_id(&item.url));
-            let stem_hint = item
-                .file_path
-                .file_stem()
+            let stem_hint = fallback_path
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .or_else(|| item.file_path.file_stem())
                 .and_then(|s| s.to_str())
                 .map(str::to_string);
             cleanup_ytdlp_part_files_for_media(
@@ -2740,20 +3074,27 @@ where
         };
         let mut ff_cmd = Command::new(&ffmpeg);
         crate::extractor::configure_silent_command(&mut ff_cmd);
-        let out = ff_cmd
-            .args([
-                "-y",
-                "-i",
-                &ts_path.to_string_lossy(),
-                "-c",
-                "copy",
-                "-bsf:a",
-                "aac_adtstoasc",
-                &mp4_path.to_string_lossy(),
-            ])
-            .output()
-            .await;
-        if let Ok(o) = out {
+        ff_cmd.args([
+            "-y",
+            "-i",
+            &ts_path.to_string_lossy(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+            &mp4_path.to_string_lossy(),
+        ]);
+        let out = run_cancellable_output(ff_cmd, Some(&cancel)).await;
+        if cancel.is_stopped() {
+            if cancel.cancelled.load(Ordering::SeqCst) {
+                let _ = tokio::fs::remove_file(&mp4_path).await;
+                let _ = tokio::fs::remove_file(&ts_path).await;
+                return Err(anyhow!("Download cancelado pelo usuário"));
+            }
+            item.status = DownloadStatus::Paused;
+            return Ok(item);
+        }
+        if let Ok(Some(o)) = out {
             if o.status.success() {
                 let _ = tokio::fs::remove_file(&ts_path).await;
                 mp4_path
@@ -3615,9 +3956,9 @@ where
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
-    let mut child = cmd.spawn().context("Falha ao iniciar FFmpeg")?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("Sem stdout do FFmpeg"))?;
-    let stderr = child.stderr.take().ok_or_else(|| anyhow!("Sem stderr do FFmpeg"))?;
+    let mut child = ManagedChild::spawn(cmd).context("Falha ao iniciar FFmpeg")?;
+    let stdout = child.take_stdout().ok_or_else(|| anyhow!("Sem stdout do FFmpeg"))?;
+    let stderr = child.take_stderr().ok_or_else(|| anyhow!("Sem stderr do FFmpeg"))?;
 
     let stderr_tail = Arc::new(parking_lot::Mutex::new(String::new()));
     let stderr_clone = stderr_tail.clone();
@@ -3641,14 +3982,14 @@ where
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill().await;
+            child.kill_tree().await;
             return Err(anyhow!("Compressão cancelada pelo usuário."));
         }
 
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill().await;
+                    child.kill_tree().await;
                     return Err(anyhow!("Compressão cancelada pelo usuário."));
                 }
             }
@@ -4157,5 +4498,92 @@ mod tests {
         assert!(other_part.is_file(), "unrelated video .part must not be touched");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn managed_child_kill_tree_terminates_descendants_and_unlocks_part_file() {
+        let dir = std::env::temp_dir().join(format!("vortex_job_tree_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part_path = dir.join("Tealzlol (live) [319697469813].mp4.part");
+
+        let ps_script = "$fs = [System.IO.File]::Open($env:VORTEX_TEST_PART, [System.IO.FileMode]::Create, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); Start-Sleep -Seconds 30";
+        let utf16_bytes: Vec<u8> = ps_script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut encoded = String::new();
+        for chunk in utf16_bytes.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+            let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            encoded.push(B64[(n >> 18) & 63] as char);
+            encoded.push(B64[(n >> 12) & 63] as char);
+            encoded.push(if chunk.len() > 1 { B64[(n >> 6) & 63] as char } else { '=' });
+            encoded.push(if chunk.len() > 2 { B64[n & 63] as char } else { '=' });
+        }
+
+        let mut cmd = Command::new("cmd.exe");
+        cmd.env("VORTEX_TEST_PART", &part_path)
+            .args([
+                "/C",
+                &format!(
+                    "powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}"
+                ),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+
+        let mut managed = ManagedChild::spawn(cmd).expect("spawn nested cmd -> powershell tree");
+
+        let mut locked = false;
+        for _ in 0..80 {
+            if part_path.exists() && std::fs::remove_file(&part_path).is_err() {
+                locked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            locked,
+            "grandchild process should hold an open lock on .part (exists={})",
+            part_path.exists()
+        );
+
+        managed.kill_tree().await;
+        cleanup_ytdlp_part_files_for_media(&dir, Some("319697469813"), None);
+
+        assert!(
+            !part_path.exists(),
+            ".part file must be unlocked and deleted after process tree termination"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_cancellable_output_kills_running_process_immediately() {
+        let cancel = Arc::new(DownloadCancelHandle::new());
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel_trigger.cancel();
+        });
+
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 > NUL"])
+            .creation_flags(0x0800_0000);
+
+        let started = Instant::now();
+        let res = run_cancellable_output(cmd, Some(&cancel)).await.unwrap();
+        assert!(res.is_none(), "cancelled command must return Ok(None)");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancellation must terminate the command promptly"
+        );
     }
 }

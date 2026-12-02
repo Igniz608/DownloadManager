@@ -6,8 +6,9 @@ use md5::{Digest as Md5Digest, Md5};
 use parking_lot::{Mutex, RwLock};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED, RANGE, RETRY_AFTER, USER_AGENT,
+    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED, RANGE, RETRY_AFTER,
+    USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
 use sha2::Sha256;
@@ -402,6 +403,7 @@ pub fn build_http_client() -> Result<Client> {
     );
     Ok(Client::builder()
         .default_headers(default_headers)
+        .http1_only()
         .dns_resolver(shared_dns_resolver())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
@@ -2674,6 +2676,7 @@ async fn download_segment_loop(
         };
 
         let req = apply_custom_headers(client.get(url), headers)
+            .header(ACCEPT_ENCODING, "identity")
             .header(RANGE, format!("bytes={range_start}-{req_end}"));
 
         let resp = match req.send().await {

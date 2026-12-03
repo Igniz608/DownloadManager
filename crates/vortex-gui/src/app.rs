@@ -218,7 +218,7 @@ pub struct VortexApp {
 
     last_applied_theme_hash: u64,
     last_api_card_height: f32,
-    last_min_window_height: f32,
+    did_initial_viewport_clamp: bool,
     webview_child: Option<std::process::Child>,
     quit_requested: bool,
     tray_menu_events: Arc<Mutex<Vec<MenuEvent>>>,
@@ -341,7 +341,7 @@ impl VortexApp {
             show_update_modal: false,
             last_applied_theme_hash: 0,
             last_api_card_height: 96.0,
-            last_min_window_height: 0.0,
+            did_initial_viewport_clamp: false,
             webview_child: None,
             quit_requested: false,
             tray_menu_events,
@@ -525,6 +525,41 @@ impl VortexApp {
         }
     }
 
+    fn clamp_initial_viewport_if_needed(&mut self, ctx: &egui::Context) {
+        if self.did_initial_viewport_clamp {
+            return;
+        }
+        let vp = ctx.input(|i| i.viewport().clone());
+        let maximized = vp.maximized == Some(true);
+        let fullscreen = vp.fullscreen == Some(true);
+        let minimized = vp.minimized == Some(true);
+        if maximized || fullscreen {
+            self.did_initial_viewport_clamp = true;
+            return;
+        }
+        let (Some(monitor_size), Some(inner_rect)) = (vp.monitor_size, vp.inner_rect) else {
+            return;
+        };
+        if inner_rect.width() <= 1.0 || inner_rect.height() <= 1.0 {
+            return;
+        }
+        self.did_initial_viewport_clamp = true;
+        let action = compute_initial_viewport_clamp(
+            monitor_size,
+            inner_rect,
+            vp.outer_rect,
+            maximized,
+            fullscreen,
+            minimized,
+        );
+        if let Some(size) = action.inner_size {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        if let Some(pos) = action.outer_position {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
+    }
+
     fn sync_theme(&mut self, ctx: &egui::Context) {
         let theme = self.manager.settings.read().theme.clone();
         let bytes = serde_json::to_vec(&theme).unwrap_or_default();
@@ -584,6 +619,7 @@ impl eframe::App for VortexApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.clamp_initial_viewport_if_needed(&ctx);
         self.sync_theme(&ctx);
         self.check_clipboard();
         self.handle_dropped_files(&ctx);
@@ -876,161 +912,163 @@ impl VortexApp {
         let grabbed_count = snap.grabbed_links.len();
 
         let ctx = ui.ctx().clone();
-        let mut required_sidebar_h = 0.0f32;
+        let viewport_rect = ctx.content_rect();
+        let max_sidebar_w = if viewport_rect.width() > 0.0 && viewport_rect.width() < 860.0 {
+            (viewport_rect.width() * 0.28).clamp(170.0, 220.0)
+        } else {
+            320.0
+        };
+        let sidebar_w = theme.sidebar_width.clamp(170.0, max_sidebar_w);
+        let est_sidebar_h = (viewport_rect.height() - top_bar_h).max(0.0);
+        let compact_sidebar = theme.compact_mode || (est_sidebar_h > 0.0 && est_sidebar_h < 650.0);
+        let frame_vmargin: i8 = if compact_sidebar { 8 } else { 12 };
+
         egui::Panel::left("sidebar")
             .resizable(false)
-            .exact_size(theme.sidebar_width.clamp(170.0, 320.0))
+            .exact_size(sidebar_w)
             .frame(
                 Frame::new()
                     .fill(to_c32(theme.bg_secondary))
                     .stroke(Stroke::new(1.0, to_c32(theme.border)))
-                    .inner_margin(Margin::same(12)),
+                    .inner_margin(Margin::symmetric(12, frame_vmargin)),
             )
             .show(ui, |ui| {
-                let inner_top = ui.max_rect().top();
-                ui.label(
-                    RichText::new("BIBLIOTECA")
-                        .small()
-                        .strong()
-                        .color(to_c32(theme.text_muted)),
-                );
-                ui.add_space(4.0);
-
-                nav_item(ui, &mut self.active_tab, NavTab::All, "Todos os Downloads", Some(total), theme);
-                nav_item(ui, &mut self.active_tab, NavTab::Active, "Ativos", Some(active), theme);
-                nav_item(ui, &mut self.active_tab, NavTab::Completed, "Concluídos", Some(completed), theme);
-                nav_item(ui, &mut self.active_tab, NavTab::Packages, "Pacotes Multi-Parte", Some(pkg_count), theme);
-                nav_item(ui, &mut self.active_tab, NavTab::Media, "Vídeos & Mídias", Some(media_count), theme);
-                nav_item(ui, &mut self.active_tab, NavTab::Torrents, "Torrents", Some(torrent_count), theme);
-                nav_item(ui, &mut self.active_tab, NavTab::LinkGrabber, "LinkGrabber", Some(grabbed_count), theme);
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("SISTEMA & PLUGINS")
-                        .small()
-                        .strong()
-                        .color(to_c32(theme.text_muted)),
-                );
-                ui.add_space(4.0);
-
-                nav_item(ui, &mut self.active_tab, NavTab::Extractors, "Extratores & Plugins", None, theme);
-                nav_item(ui, &mut self.active_tab, NavTab::Extension, "Extensão Navegador", None, theme);
-                nav_item(ui, &mut self.active_tab, NavTab::Themes, "Personalizar Tema", None, theme);
-                nav_item(ui, &mut self.active_tab, NavTab::Settings, "Configurações", None, theme);
-
-                let nav_used_h = (ui.cursor().min.y - inner_top).max(0.0);
-                let min_gap = 10.0;
-                let spacer = (ui.available_height() - self.last_api_card_height).max(min_gap);
-                ui.add_space(spacer);
-
-                let ext_count = self
-                    .manager
-                    .settings
-                    .read()
-                    .extractors
-                    .iter()
-                    .filter(|e| e.detected)
-                    .count();
-                let yt_ok = snap.media_tools.yt_dlp_path.is_some();
-                let ff_ok = snap.media_tools.ffmpeg_path.is_some();
-                let card_resp = Frame::new()
-                    .fill(to_c32(theme.bg_card))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10))
+                let panel_avail_h = ui.available_height();
+                ScrollArea::vertical()
+                    .id_salt("sidebar_scroll")
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
+                        if compact_sidebar {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                        }
+                        let content_top = ui.cursor().min.y;
                         ui.label(
-                            RichText::new(format!(
-                                "API Local: :{}",
-                                self.manager.settings.read().ipc_port
-                            ))
-                            .small()
-                            .color(to_c32(theme.accent)),
-                        );
-                        ui.label(
-                            RichText::new(format!("Extratores detectados: {ext_count}"))
-                                .small()
-                                .color(to_c32(theme.text_muted)),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "yt-dlp: {}  |  FFmpeg: {}",
-                                if yt_ok { "OK" } else { "Ausente" },
-                                if ff_ok { "OK" } else { "Ausente" }
-                            ))
-                            .small()
-                            .color(to_c32(theme.text_muted)),
-                        );
-                        ui.label(
-                            RichText::new(format!("VortexDL v{}", current_app_version()))
+                            RichText::new("BIBLIOTECA")
                                 .small()
                                 .strong()
-                                .color(to_c32(theme.text_primary)),
+                                .color(to_c32(theme.text_muted)),
                         );
-                        ui.add_space(4.0);
-                        let upd_snapshot = self.update_status.lock().clone();
-                        match &upd_snapshot {
-                            AppUpdateStatus::Checking => {
-                                ui.add_enabled(
-                                    false,
-                                    egui::Button::new(RichText::new("Verificando...").small()),
+                        ui.add_space(if compact_sidebar { 2.0 } else { 4.0 });
+
+                        nav_item(ui, &mut self.active_tab, NavTab::All, "Todos os Downloads", Some(total), theme, compact_sidebar);
+                        nav_item(ui, &mut self.active_tab, NavTab::Active, "Ativos", Some(active), theme, compact_sidebar);
+                        nav_item(ui, &mut self.active_tab, NavTab::Completed, "Concluídos", Some(completed), theme, compact_sidebar);
+                        nav_item(ui, &mut self.active_tab, NavTab::Packages, "Pacotes Multi-Parte", Some(pkg_count), theme, compact_sidebar);
+                        nav_item(ui, &mut self.active_tab, NavTab::Media, "Vídeos & Mídias", Some(media_count), theme, compact_sidebar);
+                        nav_item(ui, &mut self.active_tab, NavTab::Torrents, "Torrents", Some(torrent_count), theme, compact_sidebar);
+                        nav_item(ui, &mut self.active_tab, NavTab::LinkGrabber, "LinkGrabber", Some(grabbed_count), theme, compact_sidebar);
+
+                        ui.add_space(if compact_sidebar { 6.0 } else { 12.0 });
+                        ui.separator();
+                        ui.add_space(if compact_sidebar { 4.0 } else { 8.0 });
+                        ui.label(
+                            RichText::new("SISTEMA & PLUGINS")
+                                .small()
+                                .strong()
+                                .color(to_c32(theme.text_muted)),
+                        );
+                        ui.add_space(if compact_sidebar { 2.0 } else { 4.0 });
+
+                        nav_item(ui, &mut self.active_tab, NavTab::Extractors, "Extratores & Plugins", None, theme, compact_sidebar);
+                        nav_item(ui, &mut self.active_tab, NavTab::Extension, "Extensão Navegador", None, theme, compact_sidebar);
+                        nav_item(ui, &mut self.active_tab, NavTab::Themes, "Personalizar Tema", None, theme, compact_sidebar);
+                        nav_item(ui, &mut self.active_tab, NavTab::Settings, "Configurações", None, theme, compact_sidebar);
+
+                        let nav_used_h = (ui.cursor().min.y - content_top).max(0.0);
+                        let min_gap = if compact_sidebar { 8.0 } else { 10.0 };
+                        let spacer = (panel_avail_h - nav_used_h - self.last_api_card_height - 2.0)
+                            .max(min_gap);
+                        ui.add_space(spacer);
+
+                        let ext_count = self
+                            .manager
+                            .settings
+                            .read()
+                            .extractors
+                            .iter()
+                            .filter(|e| e.detected)
+                            .count();
+                        let yt_ok = snap.media_tools.yt_dlp_path.is_some();
+                        let ff_ok = snap.media_tools.ffmpeg_path.is_some();
+                        let card_resp = Frame::new()
+                            .fill(to_c32(theme.bg_card))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(if compact_sidebar { 8 } else { 10 }))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "API Local: :{}",
+                                        self.manager.settings.read().ipc_port
+                                    ))
+                                    .small()
+                                    .color(to_c32(theme.accent)),
                                 );
-                            }
-                            AppUpdateStatus::Available(info) => {
-                                if accent_button(
-                                    ui,
-                                    format!("Atualizar -> v{}", info.latest_version),
-                                    theme,
-                                )
-                                .clicked()
-                                {
-                                    self.show_update_modal = true;
+                                ui.label(
+                                    RichText::new(format!("Extratores detectados: {ext_count}"))
+                                        .small()
+                                        .color(to_c32(theme.text_muted)),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "yt-dlp: {}  |  FFmpeg: {}",
+                                        if yt_ok { "OK" } else { "Ausente" },
+                                        if ff_ok { "OK" } else { "Ausente" }
+                                    ))
+                                    .small()
+                                    .color(to_c32(theme.text_muted)),
+                                );
+                                ui.label(
+                                    RichText::new(format!("VortexDL v{}", current_app_version()))
+                                        .small()
+                                        .strong()
+                                        .color(to_c32(theme.text_primary)),
+                                );
+                                ui.add_space(4.0);
+                                let upd_snapshot = self.update_status.lock().clone();
+                                match &upd_snapshot {
+                                    AppUpdateStatus::Checking => {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new(RichText::new("Verificando...").small()),
+                                        );
+                                    }
+                                    AppUpdateStatus::Available(info) => {
+                                        if accent_button(
+                                            ui,
+                                            format!("Atualizar -> v{}", info.latest_version),
+                                            theme,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.show_update_modal = true;
+                                        }
+                                    }
+                                    AppUpdateStatus::Downloading { .. } | AppUpdateStatus::ReadyToRestart => {
+                                        if ui
+                                            .button(RichText::new("Atualizando...").small())
+                                            .clicked()
+                                        {
+                                            self.show_update_modal = true;
+                                        }
+                                    }
+                                    _ => {
+                                        if ui
+                                            .button(RichText::new("Verificar Atualização").small())
+                                            .clicked()
+                                        {
+                                            self.trigger_update_check(true);
+                                        }
+                                    }
                                 }
-                            }
-                            AppUpdateStatus::Downloading { .. } | AppUpdateStatus::ReadyToRestart => {
-                                if ui
-                                    .button(RichText::new("Atualizando...").small())
-                                    .clicked()
-                                {
-                                    self.show_update_modal = true;
-                                }
-                            }
-                            _ => {
-                                if ui
-                                    .button(RichText::new("Verificar Atualização").small())
-                                    .clicked()
-                                {
-                                    self.trigger_update_check(true);
-                                }
-                            }
+                            });
+
+                        let card_h = card_resp.response.rect.height();
+                        if card_h > 1.0 {
+                            self.last_api_card_height = card_h;
                         }
                     });
-
-                let card_h = card_resp.response.rect.height();
-                if card_h > 1.0 {
-                    self.last_api_card_height = card_h;
-                }
-                required_sidebar_h = nav_used_h + min_gap + self.last_api_card_height + 26.0;
             });
-
-        let min_total_h = (top_bar_h + required_sidebar_h).ceil();
-        if (min_total_h - self.last_min_window_height).abs() >= 1.0 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
-                860.0,
-                min_total_h,
-            )));
-            self.last_min_window_height = min_total_h;
-        }
-        if let Some(inner_rect) = ctx.input(|i| i.viewport().inner_rect) {
-            if inner_rect.height() + 1.0 < min_total_h {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                    inner_rect.width().max(860.0),
-                    min_total_h,
-                )));
-            }
-        }
     }
 
     fn render_clipboard_banner(&mut self, ui: &mut Ui, theme: &ThemeConfig) {
@@ -3103,6 +3141,10 @@ impl VortexApp {
     }
 
     fn render_media_view(&mut self, ui: &mut Ui, snap: &ManagerSnapshot, theme: &ThemeConfig) {
+        ScrollArea::vertical()
+            .id_salt("media_view_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         ui.heading("Downloader Universal de Vídeos & Mídias");
         ui.label(
             RichText::new(
@@ -3138,11 +3180,12 @@ impl VortexApp {
             .corner_radius(CornerRadius::same(theme.corner_radius as u8))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("URL da Mídia / Vídeo / Stream (.m3u8):");
+                    let url_w = (ui.available_width() - 72.0).clamp(180.0, 370.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.media_url)
-                            .desired_width(370.0)
+                            .desired_width(url_w)
                             .hint_text("https://... (página de vídeo, playlist ou stream .m3u8)"),
                     );
                     if ui.button("Colar").clicked() {
@@ -3339,6 +3382,7 @@ impl VortexApp {
                 }
             }
         }
+        });
     }
 
     fn render_extractors_view(&mut self, ui: &mut Ui, theme: &ThemeConfig) {
@@ -4011,6 +4055,10 @@ impl VortexApp {
     }
 
     fn render_themes_view(&mut self, ui: &mut Ui, theme: &ThemeConfig) {
+        ScrollArea::vertical()
+            .id_salt("themes_view_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         ui.heading("Theme Studio — Personalização Visual");
         ui.label(
             RichText::new("Escolha um tema pronto ou personalize cores, cantos arredondados, densidade, escala de fonte e painéis ao vivo.")
@@ -4047,26 +4095,40 @@ impl VortexApp {
                 .corner_radius(CornerRadius::same(theme.corner_radius as u8))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.columns(2, |cols| {
-                        cols[0].label(RichText::new("Paleta de Cores").strong());
-                        changed |= color_row(&mut cols[0], "Fundo Principal", &mut t.bg_primary);
-                        changed |= color_row(&mut cols[0], "Fundo Secundário / Barra", &mut t.bg_secondary);
-                        changed |= color_row(&mut cols[0], "Cartões", &mut t.bg_card);
-                        changed |= color_row(&mut cols[0], "Destaque (Accent)", &mut t.accent);
-                        changed |= color_row(&mut cols[0], "Texto Principal", &mut t.text_primary);
-                        changed |= color_row(&mut cols[0], "Texto Secundário", &mut t.text_muted);
-                        changed |= color_row(&mut cols[0], "Bordas", &mut t.border);
-                        changed |= color_row(&mut cols[0], "Sucesso / Velocidade", &mut t.success);
+                    let render_palette = |ui: &mut Ui, t: &mut ThemeConfig, changed: &mut bool| {
+                        ui.label(RichText::new("Paleta de Cores").strong());
+                        *changed |= color_row(ui, "Fundo Principal", &mut t.bg_primary);
+                        *changed |= color_row(ui, "Fundo Secundário / Barra", &mut t.bg_secondary);
+                        *changed |= color_row(ui, "Cartões", &mut t.bg_card);
+                        *changed |= color_row(ui, "Destaque (Accent)", &mut t.accent);
+                        *changed |= color_row(ui, "Texto Principal", &mut t.text_primary);
+                        *changed |= color_row(ui, "Texto Secundário", &mut t.text_muted);
+                        *changed |= color_row(ui, "Bordas", &mut t.border);
+                        *changed |= color_row(ui, "Sucesso / Velocidade", &mut t.success);
+                    };
+                    let render_layout = |ui: &mut Ui, t: &mut ThemeConfig, changed: &mut bool| {
+                        ui.label(RichText::new("Layout & Densidade").strong());
+                        *changed |= ui.checkbox(&mut t.dark_mode, "Modo Escuro").changed();
+                        *changed |= ui.checkbox(&mut t.compact_mode, "Modo Compacto").changed();
+                        *changed |= ui.checkbox(&mut t.show_segment_bars, "Mostrar barras de segmentos HTTP").changed();
+                        *changed |= ui.checkbox(&mut t.show_speed_graph, "Mostrar gráfico de velocidade ao vivo").changed();
+                        *changed |= ui.add(egui::Slider::new(&mut t.corner_radius, 0.0..=18.0).text("Arredondamento")).changed();
+                        *changed |= ui.add(egui::Slider::new(&mut t.font_scale, 0.85..=1.3).text("Escala da Fonte")).changed();
+                        *changed |= ui.add(egui::Slider::new(&mut t.sidebar_width, 180.0..=290.0).text("Largura Sidebar")).changed();
+                    };
 
-                        cols[1].label(RichText::new("Layout & Densidade").strong());
-                        changed |= cols[1].checkbox(&mut t.dark_mode, "Modo Escuro").changed();
-                        changed |= cols[1].checkbox(&mut t.compact_mode, "Modo Compacto").changed();
-                        changed |= cols[1].checkbox(&mut t.show_segment_bars, "Mostrar barras de segmentos HTTP").changed();
-                        changed |= cols[1].checkbox(&mut t.show_speed_graph, "Mostrar gráfico de velocidade ao vivo").changed();
-                        changed |= cols[1].add(egui::Slider::new(&mut t.corner_radius, 0.0..=18.0).text("Arredondamento")).changed();
-                        changed |= cols[1].add(egui::Slider::new(&mut t.font_scale, 0.85..=1.3).text("Escala da Fonte")).changed();
-                        changed |= cols[1].add(egui::Slider::new(&mut t.sidebar_width, 180.0..=290.0).text("Largura Sidebar")).changed();
-                    });
+                    if ui.available_width() >= 640.0 {
+                        ui.columns(2, |cols| {
+                            render_palette(&mut cols[0], t, &mut changed);
+                            render_layout(&mut cols[1], t, &mut changed);
+                        });
+                    } else {
+                        render_palette(ui, t, &mut changed);
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        render_layout(ui, t, &mut changed);
+                    }
 
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
@@ -4091,9 +4153,14 @@ impl VortexApp {
         if changed {
             let _ = self.manager.save_current_settings();
         }
+        });
     }
 
     fn render_settings_view(&mut self, ui: &mut Ui, theme: &ThemeConfig) {
+        ScrollArea::vertical()
+            .id_salt("settings_view_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         ui.heading("Configurações Gerais");
         ui.add_space(8.0);
         let mut changed = false;
@@ -4211,6 +4278,7 @@ impl VortexApp {
                 ui.add_space(8.0);
                 self.render_update_controls(ui, theme);
             });
+        });
     }
 
     fn render_new_http_modal(&mut self, ctx: &egui::Context, theme: &ThemeConfig) {
@@ -4218,15 +4286,25 @@ impl VortexApp {
             return;
         }
         let extractors = self.manager.settings.read().extractors.clone();
+        let vp = ctx.content_rect();
+        let modal_w = (vp.width() - 48.0).clamp(320.0, 520.0);
+        let modal_max_h = (vp.height() - 96.0).max(200.0);
         egui::Window::new("Novo Download")
             .collapsible(false)
             .resizable(false)
+            .constrain(true)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_width(480.0);
+                ui.set_min_width(modal_w);
+                ui.set_max_width(modal_w);
+                ScrollArea::vertical()
+                    .id_salt("new_http_modal_scroll")
+                    .max_height(modal_max_h)
+                    .show(ui, |ui| {
                 ui.label("URL (HTTP/HTTPS ou Magnet):");
                 ui.horizontal(|ui| {
-                    let resp = ui.add(egui::TextEdit::singleline(&mut self.new_http_url).desired_width(410.0));
+                    let url_w = (ui.available_width() - 68.0).max(180.0);
+                    let resp = ui.add(egui::TextEdit::singleline(&mut self.new_http_url).desired_width(url_w));
                     if self.focus_new_http_url {
                         resp.request_focus();
                         self.focus_new_http_url = false;
@@ -4371,6 +4449,7 @@ impl VortexApp {
                             self.show_new_http_modal = false;
                         }
                     });
+                });
                 });
             });
     }
@@ -5032,14 +5111,23 @@ impl VortexApp {
         }
 
         let mut open = self.show_video_compress_modal;
+        let vp = ctx.content_rect();
+        let modal_w = (vp.width() - 48.0).clamp(360.0, 620.0);
+        let modal_max_h = (vp.height() - 96.0).max(220.0);
         egui::Window::new("Comprimir Vídeo (Máxima Qualidade)")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(600.0)
+            .constrain(true)
+            .default_width(modal_w)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_width(540.0);
+                ui.set_min_width(modal_w.min(540.0));
+                ui.set_max_width(modal_w);
+                ScrollArea::vertical()
+                    .id_salt("video_compress_modal_scroll")
+                    .max_height(modal_max_h)
+                    .show(ui, |ui| {
 
                 if snap.media_tools.ffmpeg_path.is_none() {
                     Frame::new()
@@ -5384,6 +5472,7 @@ impl VortexApp {
                         }
                     });
                 }
+                });
             });
 
         if !open {
@@ -5681,6 +5770,97 @@ fn danger_outline_button(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ViewportClampAction {
+    inner_size: Option<Vec2>,
+    outer_position: Option<egui::Pos2>,
+}
+
+fn compute_initial_viewport_clamp(
+    monitor_size: Vec2,
+    inner_rect: egui::Rect,
+    outer_rect: Option<egui::Rect>,
+    maximized: bool,
+    fullscreen: bool,
+    minimized: bool,
+) -> ViewportClampAction {
+    if maximized
+        || fullscreen
+        || minimized
+        || monitor_size.x <= 0.0
+        || monitor_size.y <= 0.0
+        || inner_rect.width() <= 1.0
+        || inner_rect.height() <= 1.0
+    {
+        return ViewportClampAction {
+            inner_size: None,
+            outer_position: None,
+        };
+    }
+
+    let (chrome_w, chrome_h) = match outer_rect {
+        Some(outer)
+            if outer.width() >= inner_rect.width() && outer.height() >= inner_rect.height() =>
+        {
+            (
+                (outer.width() - inner_rect.width()).clamp(0.0, 40.0),
+                (outer.height() - inner_rect.height()).clamp(0.0, 72.0),
+            )
+        }
+        _ => (16.0, 39.0),
+    };
+
+    const TASKBAR_RESERVE_H: f32 = 48.0;
+    const MARGIN_W: f32 = 16.0;
+    let max_inner_w = (monitor_size.x - chrome_w - MARGIN_W).max(320.0);
+    let max_inner_h = (monitor_size.y - chrome_h - TASKBAR_RESERVE_H).max(320.0);
+    let min_w = 680.0_f32.min(max_inner_w);
+    let min_h = 480.0_f32.min(max_inner_h);
+
+    let need_resize =
+        inner_rect.width() > max_inner_w + 1.0 || inner_rect.height() > max_inner_h + 1.0;
+    let target_w = inner_rect.width().clamp(min_w, max_inner_w).floor();
+    let target_h = inner_rect.height().clamp(min_h, max_inner_h).floor();
+    let inner_size = need_resize.then_some(Vec2::new(target_w, target_h));
+
+    let outer_position = outer_rect.and_then(|outer| {
+        // Only adjust window position when it belongs to the primary monitor coordinate space
+        // so secondary monitors with negative or offset origins are never moved unexpectedly.
+        let on_primary_origin = outer.min.x >= -16.0
+            && outer.min.x < monitor_size.x
+            && outer.min.y >= -16.0
+            && outer.min.y < monitor_size.y;
+        if !on_primary_origin {
+            return None;
+        }
+        let target_outer_w = if need_resize {
+            target_w + chrome_w
+        } else {
+            outer.width()
+        };
+        let target_outer_h = if need_resize {
+            target_h + chrome_h
+        } else {
+            outer.height()
+        };
+        let work_h = (monitor_size.y - 40.0).max(target_outer_h);
+        let max_x = (monitor_size.x - target_outer_w).max(0.0);
+        let max_y = (work_h - target_outer_h).max(0.0);
+        let clamped_x = outer.min.x.clamp(0.0, max_x);
+        let clamped_y = outer.min.y.clamp(0.0, max_y);
+        if (clamped_x - outer.min.x).abs() >= 1.0 || (clamped_y - outer.min.y).abs() >= 1.0 {
+            Some(egui::pos2(clamped_x.floor(), clamped_y.floor()))
+        } else {
+            None
+        }
+    });
+
+    ViewportClampAction {
+        inner_size,
+        outer_position,
+    }
+}
+
 fn nav_item(
     ui: &mut Ui,
     current: &mut NavTab,
@@ -5688,6 +5868,7 @@ fn nav_item(
     label: &str,
     badge: Option<usize>,
     theme: &ThemeConfig,
+    compact: bool,
 ) {
     let selected = *current == tab;
     let id = ui.make_persistent_id(("nav_item", label));
@@ -5709,7 +5890,7 @@ fn nav_item(
     let inner = Frame::new()
         .fill(fill)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 7))
+        .inner_margin(Margin::symmetric(10, if compact { 5 } else { 7 }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -6139,6 +6320,99 @@ fn close_to_tray_label(mode: CloseToTrayMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_viewport_clamp_fits_1366x768_and_never_touches_maximized() {
+        let monitor = Vec2::new(1366.0, 768.0);
+        let oversized_inner = egui::Rect::from_min_size(egui::pos2(100.0, 39.0), Vec2::new(1240.0, 760.0));
+        let oversized_outer = egui::Rect::from_min_size(egui::pos2(92.0, 0.0), Vec2::new(1256.0, 799.0));
+
+        let clamped = compute_initial_viewport_clamp(
+            monitor,
+            oversized_inner,
+            Some(oversized_outer),
+            false,
+            false,
+            false,
+        );
+        let new_size = clamped.inner_size.expect("oversized window should be clamped on 1366x768");
+        assert!(new_size.x <= 1334.0, "width should fit monitor: {new_size:?}");
+        assert!(new_size.y <= 681.0, "height should fit above Windows taskbar: {new_size:?}");
+
+        // When maximized, clamp must be a strict no-op so it never snaps back out of maximize.
+        let max_inner = egui::Rect::from_min_size(egui::pos2(0.0, 31.0), Vec2::new(1366.0, 697.0));
+        let max_outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1366.0, 728.0));
+        let max_action = compute_initial_viewport_clamp(
+            monitor,
+            max_inner,
+            Some(max_outer),
+            true,
+            false,
+            false,
+        );
+        assert_eq!(max_action.inner_size, None);
+        assert_eq!(max_action.outer_position, None);
+
+        // Normal 1200x680 on 1920x1080 should remain untouched.
+        let hd_monitor = Vec2::new(1920.0, 1080.0);
+        let normal_inner = egui::Rect::from_min_size(egui::pos2(120.0, 80.0), Vec2::new(1200.0, 680.0));
+        let normal_outer = egui::Rect::from_min_size(egui::pos2(112.0, 41.0), Vec2::new(1216.0, 719.0));
+        let hd_action = compute_initial_viewport_clamp(
+            hd_monitor,
+            normal_inner,
+            Some(normal_outer),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(hd_action.inner_size, None);
+        assert_eq!(hd_action.outer_position, None);
+
+        // Off-bottom window on 1366x768 must also be lifted above the taskbar.
+        let shifted_inner = egui::Rect::from_min_size(egui::pos2(100.0, 99.0), Vec2::new(1240.0, 760.0));
+        let shifted_outer = egui::Rect::from_min_size(egui::pos2(92.0, 60.0), Vec2::new(1256.0, 799.0));
+        let lifted = compute_initial_viewport_clamp(
+            monitor,
+            shifted_inner,
+            Some(shifted_outer),
+            false,
+            false,
+            false,
+        );
+        let lifted_size = lifted.inner_size.expect("shifted window should be resized");
+        let lifted_pos = lifted.outer_position.expect("off-bottom window should be repositioned");
+        assert!(
+            lifted_pos.y + lifted_size.y + 39.0 <= monitor.y - 40.0 + 1.0,
+            "repositioned window should fit above taskbar: pos={lifted_pos:?} size={lifted_size:?}"
+        );
+
+        // 1366x768 at 125% Windows scaling (~1093x614 logical points) must also clamp cleanly.
+        let scaled_monitor = Vec2::new(1093.0, 614.0);
+        let scaled_action = compute_initial_viewport_clamp(
+            scaled_monitor,
+            oversized_inner,
+            Some(oversized_outer),
+            false,
+            false,
+            false,
+        );
+        let scaled_size = scaled_action.inner_size.expect("should clamp on scaled 1366x768");
+        assert!(scaled_size.x <= scaled_monitor.x - 16.0);
+        assert!(scaled_size.y <= scaled_monitor.y - 80.0);
+
+        // Secondary monitor coordinates must not be yanked back to primary monitor.
+        let secondary_outer = egui::Rect::from_min_size(egui::pos2(1960.0, 40.0), Vec2::new(1256.0, 799.0));
+        let secondary_action = compute_initial_viewport_clamp(
+            monitor,
+            oversized_inner,
+            Some(secondary_outer),
+            false,
+            false,
+            false,
+        );
+        assert!(secondary_action.inner_size.is_some());
+        assert_eq!(secondary_action.outer_position, None);
+    }
 
     #[test]
     fn close_to_tray_defaults_to_when_downloading() {

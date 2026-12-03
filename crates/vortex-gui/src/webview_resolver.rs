@@ -468,8 +468,8 @@ pub fn run_resolver_window(port: u16, initial_url: String) {
 
     let window = match WindowBuilder::new()
         .with_title("VortexDL — Verificação Humana / Captcha")
-        .with_inner_size(LogicalSize::new(620.0, 720.0))
-        .with_min_inner_size(LogicalSize::new(420.0, 480.0))
+        .with_inner_size(LogicalSize::new(620.0, 660.0))
+        .with_min_inner_size(LogicalSize::new(420.0, 440.0))
         .build(&event_loop)
     {
         Ok(w) => w,

@@ -4,8 +4,9 @@ use regex::Regex;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -120,14 +121,22 @@ pub fn fallback_filename_from_url(url_str: &str) -> String {
         return "torrent_magnet.torrent".to_string();
     }
     if let Ok(parsed) = url::Url::parse(url_str) {
-        if let Some(mut segs) = parsed.path_segments() {
-            if let Some(last) = segs.next_back() {
-                let decoded = url_decode_lossy(last);
-                let clean = sanitize_filename(&decoded);
-                if !clean.is_empty() {
-                    return clean;
-                }
+        let path_candidate = parsed
+            .path_segments()
+            .and_then(|mut segs| segs.next_back())
+            .map(|last| sanitize_filename(&url_decode_lossy(last)))
+            .filter(|s| !s.is_empty());
+
+        if let Some(frag) = parsed.fragment() {
+            let frag_clean = sanitize_filename(&url_decode_lossy(frag));
+            let path_has_ext = path_candidate.as_deref().is_some_and(|p| p.contains('.'));
+            if !frag_clean.is_empty() && frag_clean.contains('.') && !path_has_ext {
+                return frag_clean;
             }
+        }
+
+        if let Some(clean) = path_candidate {
+            return clean;
         }
         if let Some(host) = parsed.host_str() {
             return format!("{}.bin", sanitize_filename(host));
@@ -1753,6 +1762,9 @@ async fn probe_single_leaf(
                     }
                     Err(e) => {
                         let source_site = classify_source_site(&url);
+                        let filename = sanitize_filename(&filename);
+                        let mp = detect_multipart(&filename);
+                        let category = FileCategory::from_filename(&filename);
                         return (
                             vec![GrabbedLink {
                                 id: Uuid::new_v4(),
@@ -1762,9 +1774,9 @@ async fn probe_single_leaf(
                                 online: Some(false),
                                 probing: false,
                                 supports_ranges: false,
-                                category: FileCategory::Other,
-                                package_key: None,
-                                part_number: None,
+                                category,
+                                package_key: mp.as_ref().map(|m| m.package_key.clone()),
+                                part_number: mp.as_ref().map(|m| m.part_number),
                                 part_total: None,
                                 source_site,
                                 selected: false,
@@ -1807,8 +1819,19 @@ async fn probe_single_leaf(
         }
         Err(err) => {
             let source_site = classify_source_site(&url);
+            let filename = sanitize_filename(&filename);
             let mp = detect_multipart(&filename);
             let category = FileCategory::from_filename(&filename);
+            let err_str = err.to_string();
+            let display_err = if matches!(source_site.as_deref(), Some("FuckingFast" | "Datanodes"))
+                && (err_str.contains("403") || err_str.contains("429"))
+            {
+                format!(
+                    "Protegido por verificação/limite no navegador ({err_str}) — clique em 'Resolver no Vortex' ou 'Resolver no Navegador'"
+                )
+            } else {
+                err_str
+            };
             (
                 vec![GrabbedLink {
                     id: Uuid::new_v4(),
@@ -1825,7 +1848,7 @@ async fn probe_single_leaf(
                     source_site,
                     selected: false,
                     headers,
-                    error: Some(err.to_string()),
+                    error: Some(display_err),
                 }],
                 false,
             )
@@ -1875,12 +1898,27 @@ pub async fn probe_grabbed_links(
     urls: Vec<String>,
     headers: HashMap<String, String>,
 ) -> Vec<GrabbedLink> {
+    let global_sem = Arc::new(Semaphore::new(6));
+    let mut host_sems: HashMap<String, Arc<Semaphore>> = HashMap::new();
     let mut handles = Vec::with_capacity(urls.len());
     for url in urls {
         let c = client.clone();
         let h = headers.clone();
+        let g_sem = global_sem.clone();
+        let host_key = url::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        let h_sem = host_sems
+            .entry(host_key)
+            .or_insert_with(|| Arc::new(Semaphore::new(2)))
+            .clone();
         handles.push(tokio::spawn(async move {
-            probe_single_url_smart(&c, url, h).await
+            let _g = g_sem.acquire_owned().await;
+            let _h = h_sem.acquire_owned().await;
+            let res = probe_single_url_smart(&c, url, h).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            res
         }));
     }
 
@@ -2181,6 +2219,24 @@ mod tests {
         assert_eq!(
             cands[0].1,
             "https://lumiskipssugardaily.xyz/MTc5NTc3MDgwMTphYmM=/game.part1.rar"
+        );
+    }
+
+    #[test]
+    fn extracts_filename_from_fragment_for_id_only_hoster_urls() {
+        let ff_url = "https://fuckingfast.co/pz8s3hqei9jc#Grand_Theft_Auto_VI_Xbox_Recompile_--_fitgirl-repacks.site_--_.part01.rar";
+        let ff_name = fallback_filename_from_url(ff_url);
+        assert_eq!(
+            ff_name,
+            "Grand_Theft_Auto_VI_Xbox_Recompile_--_fitgirl-repacks.site_--_.part01.rar"
+        );
+        let mp = detect_multipart(&ff_name).expect("multipart detected");
+        assert_eq!(mp.part_number, 1);
+
+        let dn_url = "https://datanodes.to/o53nhl0s2obf/Grand_Theft_Auto_VI_Xbox_Recompile_--_fitgirl-repacks.site_--_.part01.rar#ignored_anchor";
+        assert_eq!(
+            fallback_filename_from_url(dn_url),
+            "Grand_Theft_Auto_VI_Xbox_Recompile_--_fitgirl-repacks.site_--_.part01.rar"
         );
     }
 }

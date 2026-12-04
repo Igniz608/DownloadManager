@@ -1823,9 +1823,12 @@ async fn probe_single_leaf(
             let mp = detect_multipart(&filename);
             let category = FileCategory::from_filename(&filename);
             let err_str = err.to_string();
-            let display_err = if matches!(source_site.as_deref(), Some("FuckingFast" | "Datanodes"))
-                && (err_str.contains("403") || err_str.contains("429"))
-            {
+            let is_hoster_browser_fallback =
+                (matches!(source_site.as_deref(), Some("FuckingFast"))
+                    && (err_str.contains("403") || err_str.contains("429")))
+                || (matches!(source_site.as_deref(), Some("Datanodes"))
+                    && (err_str.contains("403") || err_str.contains("429") || err_str.contains("404")));
+            let display_err = if is_hoster_browser_fallback {
                 format!(
                     "Protegido por verificação/limite no navegador ({err_str}) — clique em 'Resolver no Vortex' ou 'Resolver no Navegador'"
                 )

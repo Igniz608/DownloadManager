@@ -65,6 +65,8 @@ const INIT_SCRIPT: &str = r####"
   let resolved = false;
   let sawChallenge = false;
   let autoCaptureTimer = null;
+  let ffClicks = 0;
+  let ffNextClickAt = 0;
 
   function cleanUrl() {
     return window.location.href.split("#")[0];
@@ -148,6 +150,11 @@ const INIT_SCRIPT: &str = r####"
       }
     }
     return null;
+  }
+
+  function isFuckingFastPage() {
+    const host = (window.location.hostname || "").toLowerCase();
+    return host === "fuckingfast.co" || host.endsWith(".fuckingfast.co");
   }
 
   function isChallengePage() {
@@ -328,6 +335,22 @@ const INIT_SCRIPT: &str = r####"
           return;
         }
         setStatus("VortexDL: aguardando botão de download do FileDitch...");
+      }
+      return;
+    }
+
+    if (isFuckingFastPage()) {
+      if (isChallengePage()) {
+        sawChallenge = true;
+        setStatus("VortexDL: marque a verificação humana acima...");
+        return;
+      }
+      const btn = document.querySelector("a.link-button[hx-post], a.gay-button");
+      if (btn && ffClicks < 3 && Date.now() >= ffNextClickAt) {
+        ffClicks += 1;
+        ffNextClickAt = Date.now() + 1500;
+        setStatus(`VortexDL: iniciando download no FuckingFast (clique ${ffClicks})...`);
+        try { btn.click(); } catch (_) {}
       }
       return;
     }

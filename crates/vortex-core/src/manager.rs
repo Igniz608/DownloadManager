@@ -21,8 +21,9 @@ use crate::model::{
     PasswordPromptRequest, TorrentDownloadMeta, VideoCompressionCodec, VideoProbeInfo,
 };
 use crate::package_grabber::{
-    assign_package_totals, detect_multipart, extract_urls_from_text, fallback_filename_from_url,
-    find_missing_parts, is_fileditch_host, is_html_probe, is_vikingfile_host, probe_grabbed_links,
+    assign_package_totals, build_probing_placeholder, detect_multipart, extract_urls_from_text,
+    fallback_filename_from_url, find_missing_parts, is_fileditch_host, is_html_probe,
+    is_vikingfile_host, probe_grabbed_links, probe_grabbed_links_streaming,
     resolve_indirect_http_url, sanitize_filename,
 };
 use crate::state::{load_settings, load_state, save_settings};
@@ -171,7 +172,7 @@ impl DownloadManager {
         mgr
     }
 
-    fn push_notice(&self, msg: impl Into<String>) {
+    pub fn push_notice(&self, msg: impl Into<String>) {
         self.push_notice_kind(msg, false);
     }
 
@@ -927,36 +928,76 @@ impl DownloadManager {
         urls: Vec<String>,
         headers: HashMap<String, String>,
     ) {
+        let mut urls_to_probe = Vec::new();
+        let mut seen = HashSet::new();
+        {
+            let existing: HashSet<String> = self
+                .grabbed_links
+                .read()
+                .iter()
+                .map(|l| l.url.clone())
+                .collect();
+            for u in urls {
+                if !existing.contains(&u) && seen.insert(u.clone()) {
+                    urls_to_probe.push(u);
+                }
+            }
+        }
+        if urls_to_probe.is_empty() {
+            return;
+        }
+
+        let ignore_non_part = self.settings.read().grabber_ignore_non_part;
+        {
+            let mut g = self.grabbed_links.write();
+            for u in &urls_to_probe {
+                let placeholder = build_probing_placeholder(u.clone(), headers.clone());
+                if should_keep_grabbed_link(&placeholder, ignore_non_part) {
+                    g.push(placeholder);
+                }
+            }
+            assign_package_totals(&mut g);
+        }
+
         let mgr = self.clone();
         let client = self.client.clone();
         self.grabber_probe_count.fetch_add(1, Ordering::Relaxed);
         self.runtime.spawn(async move {
-            let links = probe_grabbed_links(&client, urls, headers).await;
-            let ignore_non_part = mgr.settings.read().grabber_ignore_non_part;
-            let mut kept_count = 0usize;
-            let mut ignored_non_part = 0usize;
-            {
-                let mut g = mgr.grabbed_links.write();
-                for mut link in links {
-                    if !should_keep_grabbed_link(&link, ignore_non_part) {
-                        ignored_non_part += 1;
+            let kept_count = Arc::new(AtomicUsize::new(0));
+            let ignored_non_part = Arc::new(AtomicUsize::new(0));
+            let mgr_cb = mgr.clone();
+            let kept_cb = kept_count.clone();
+            let ignored_cb = ignored_non_part.clone();
+
+            probe_grabbed_links_streaming(&client, urls_to_probe, headers, move |orig_url, items| {
+                let ignore = mgr_cb.settings.read().grabber_ignore_non_part;
+                let mut g = mgr_cb.grabbed_links.write();
+                g.retain(|l| !(l.url == orig_url && l.probing));
+                for mut link in items {
+                    if !should_keep_grabbed_link(&link, ignore) {
+                        ignored_cb.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    kept_count += 1;
+                    kept_cb.fetch_add(1, Ordering::Relaxed);
                     if !g.iter().any(|existing| existing.url == link.url) {
                         link.selected = false;
                         g.push(link);
                     }
                 }
+                assign_package_totals(&mut g);
                 sort_grabbed_links(&mut g);
-            }
+            })
+            .await;
+
             mgr.grabber_probe_count.fetch_sub(1, Ordering::Relaxed);
-            if ignored_non_part > 0 {
+            let kept = kept_count.load(Ordering::Relaxed);
+            let ignored = ignored_non_part.load(Ordering::Relaxed);
+            if ignored > 0 {
                 mgr.push_notice(format!(
-                    "{kept_count} link(s) analisados no LinkGrabber ({ignored_non_part} sem Parte ignorado(s))."
+                    "{kept} link(s) analisados no LinkGrabber ({ignored} sem Parte ignorado(s))."
                 ));
             } else {
-                mgr.push_notice(format!("{kept_count} link(s) analisados no LinkGrabber."));
+                mgr.push_notice(format!("{kept} link(s) analisados no LinkGrabber."));
             }
         });
     }
@@ -1021,6 +1062,22 @@ impl DownloadManager {
         }
         let queue_len = self.browser_resolve_queue.read().len();
         (urls, queue_len)
+    }
+
+    pub fn is_browser_resolution_active(&self) -> bool {
+        !self.browser_resolve_queue.read().is_empty()
+            || self.active_browser_resolve_url.read().is_some()
+    }
+
+    pub fn cancel_browser_resolution_queue(&self) {
+        self.browser_resolve_queue.write().clear();
+        *self.active_browser_resolve_url.write() = None;
+        let mut g = self.grabbed_links.write();
+        for link in g.iter_mut() {
+            if link.online != Some(true) && link.probing {
+                link.probing = false;
+            }
+        }
     }
 
     pub fn apply_browser_resolution(
@@ -3646,6 +3703,30 @@ mod tests {
         assert_eq!(updated.url, "https://cdn.vik1ngf1le.online/dl/xyz/fix.rar");
         assert_eq!(updated.online, Some(true));
         assert!(!updated.selected);
+    }
+
+    #[tokio::test]
+    async fn browser_resolution_active_and_cancel_clears_queue_and_probing_state() {
+        let mgr = DownloadManager::new(tokio::runtime::Handle::current());
+        let mut l1 = mk_link("part1.rar", None, Some(false));
+        l1.url = "https://fuckingfast.co/abc#part1.rar".into();
+        l1.source_site = Some("FuckingFast".into());
+        l1.error = Some("Protegido — clique em 'Resolver no Vortex'".into());
+        let mut l2 = mk_link("part2.rar", None, Some(false));
+        l2.url = "https://fuckingfast.co/def#part2.rar".into();
+        l2.source_site = Some("FuckingFast".into());
+        l2.error = Some("Protegido — clique em 'Resolver no Vortex'".into());
+        *mgr.grabbed_links.write() = vec![l1.clone(), l2.clone()];
+
+        assert!(!mgr.is_browser_resolution_active());
+        let first = mgr.queue_browser_resolutions(vec![l1.url.clone(), l2.url.clone()]);
+        assert!(first.is_some());
+        assert!(mgr.is_browser_resolution_active());
+
+        mgr.cancel_browser_resolution_queue();
+        assert!(!mgr.is_browser_resolution_active());
+        let links = mgr.grabbed_links.read();
+        assert!(links.iter().all(|l| !l.probing));
     }
 
     #[test]

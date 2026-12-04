@@ -122,6 +122,15 @@ enum AppUpdateStatus {
     Error(String),
 }
 
+struct PendingAutoDownload {
+    save_dir: PathBuf,
+    auto_extract: bool,
+    extractor_id: String,
+    password: Option<String>,
+    delete_archives: bool,
+    target_ids: HashSet<Uuid>,
+}
+
 pub struct VortexApp {
     manager: Arc<DownloadManager>,
     runtime: tokio::runtime::Handle,
@@ -165,6 +174,7 @@ pub struct VortexApp {
     grabber_extractor_id: String,
     grabber_password: String,
     grabber_delete_archives: bool,
+    pending_auto_download: Option<PendingAutoDownload>,
 
     // Media / Video state
     media_url: String,
@@ -301,6 +311,7 @@ impl VortexApp {
             grabber_extractor_id: settings.default_extractor_id.clone(),
             grabber_password: String::new(),
             grabber_delete_archives: settings.delete_archives_after_extract,
+            pending_auto_download: None,
             media_url: String::new(),
             media_save_dir: settings.default_download_dir.to_string_lossy().to_string(),
             media_audio_only: false,
@@ -381,6 +392,74 @@ impl VortexApp {
             }
         }
         let _ = open::that(&first_url);
+    }
+
+    fn poll_pending_auto_download(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(ref mut child) = self.webview_child {
+                if let Ok(Some(_)) = child.try_wait() {
+                    self.webview_child = None;
+                    if self.manager.is_browser_resolution_active() {
+                        self.manager.cancel_browser_resolution_queue();
+                        if self.pending_auto_download.take().is_some() {
+                            self.manager.push_notice(
+                                "Resolução cancelada — janela fechada antes de concluir.",
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        let Some(ref pending) = self.pending_auto_download else {
+            return;
+        };
+        if self.manager.is_browser_resolution_active() {
+            return;
+        }
+        {
+            let g = self.manager.grabbed_links.read();
+            if g.iter()
+                .any(|l| pending.target_ids.contains(&l.id) && l.probing)
+            {
+                return;
+            }
+        }
+
+        let Some(pending) = self.pending_auto_download.take() else {
+            return;
+        };
+        let remaining_selected = {
+            let mut g = self.manager.grabbed_links.write();
+            let mut count = 0usize;
+            for link in g.iter_mut() {
+                if !pending.target_ids.contains(&link.id) {
+                    continue;
+                }
+                if link.online == Some(false) {
+                    link.selected = false;
+                } else if link.selected {
+                    count += 1;
+                }
+            }
+            count
+        };
+
+        if remaining_selected > 0 {
+            self.manager.enqueue_selected_grabbed(
+                Some(pending.save_dir),
+                pending.auto_extract,
+                Some(pending.extractor_id),
+                pending.password,
+                pending.delete_archives,
+            );
+            self.active_tab = NavTab::Packages;
+        } else {
+            self.manager
+                .push_notice("Nenhum link foi resolvido para iniciar o download.");
+        }
     }
 
     pub fn set_active_tab(&mut self, tab: NavTab) {
@@ -589,6 +668,7 @@ impl Drop for VortexApp {
 impl eframe::App for VortexApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tray_events(ctx);
+        self.poll_pending_auto_download();
         self.sync_tray_badge();
         self.sync_taskbar_progress();
 
@@ -613,7 +693,14 @@ impl eframe::App for VortexApp {
         }
 
         let (active_count, _, _) = self.tray_counts();
-        let repaint_ms = if active_count > 0 { 100 } else { 500 };
+        let repaint_ms = if active_count > 0
+            || self.pending_auto_download.is_some()
+            || self.manager.is_browser_resolution_active()
+        {
+            100
+        } else {
+            500
+        };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
 
@@ -2727,9 +2814,12 @@ impl VortexApp {
         let grabber_avail_w = ui.available_width();
         let grabber_scale = theme.font_scale.clamp(0.8, 1.4);
         let use_embedded_webview = self.manager.settings.read().use_embedded_webview;
+        let pending_auto_dl_active = self.pending_auto_download.is_some();
         let grabber_mgr = self.manager.clone();
         let mut batch_resolve_urls: Option<Vec<String>> = None;
-        let render_grabber_controls = |ui: &mut Ui, batch_out: &mut Option<Vec<String>>| {
+        let mut cancel_pending_auto_dl = false;
+        let render_grabber_controls =
+            |ui: &mut Ui, batch_out: &mut Option<Vec<String>>, cancel_auto_out: &mut bool| {
             ui.label(
                 RichText::new(format!(
                     "{total_count} link(s) capturados ({selected_count} selecionados • {})",
@@ -2829,7 +2919,30 @@ impl VortexApp {
                         .color(to_c32(theme.accent)),
                 );
             }
+            if pending_auto_dl_active {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Download automático ao concluir")
+                        .small()
+                        .color(to_c32(theme.accent))
+                        .strong(),
+                );
+                if ui.small_button("Cancelar").clicked() {
+                    *cancel_auto_out = true;
+                }
+            }
         };
+        let selected_targets: Vec<(Uuid, String, bool)> = visible_links
+            .iter()
+            .filter(|l| l.selected)
+            .map(|l| {
+                (
+                    l.id,
+                    l.url.clone(),
+                    vortex_core::manager::is_browser_resolvable_link(l),
+                )
+            })
+            .collect();
         let render_grabber_start_btn = |app: &mut Self, ui: &mut Ui| {
             if selected_count > 0
                 && accent_button(ui, format!("Iniciar Download ({selected_count})"), theme)
@@ -2841,31 +2954,57 @@ impl VortexApp {
                 } else {
                     Some(app.grabber_password.trim().to_string())
                 };
-                app.manager.enqueue_selected_grabbed(
-                    Some(dir),
-                    app.grabber_auto_extract,
-                    Some(app.grabber_extractor_id.clone()),
-                    pw,
-                    app.grabber_delete_archives,
-                );
-                app.active_tab = NavTab::Packages;
+                let unresolved_urls: Vec<String> = selected_targets
+                    .iter()
+                    .filter(|(_, _, resolvable)| *resolvable)
+                    .map(|(_, url, _)| url.clone())
+                    .collect();
+                if !unresolved_urls.is_empty() {
+                    let count = unresolved_urls.len();
+                    app.pending_auto_download = Some(PendingAutoDownload {
+                        save_dir: dir,
+                        auto_extract: app.grabber_auto_extract,
+                        extractor_id: app.grabber_extractor_id.clone(),
+                        password: pw,
+                        delete_archives: app.grabber_delete_archives,
+                        target_ids: selected_targets.iter().map(|(id, _, _)| *id).collect(),
+                    });
+                    app.launch_browser_resolver(unresolved_urls);
+                    app.manager.push_notice(format!(
+                        "Resolvendo {count} link(s) no VortexDL — o download iniciará automaticamente ao concluir."
+                    ));
+                } else {
+                    app.manager.enqueue_selected_grabbed(
+                        Some(dir),
+                        app.grabber_auto_extract,
+                        Some(app.grabber_extractor_id.clone()),
+                        pw,
+                        app.grabber_delete_archives,
+                    );
+                    app.active_tab = NavTab::Packages;
+                }
             }
         };
 
         if grabber_avail_w >= 860.0 * grabber_scale {
             egui::Sides::new().shrink_left().truncate().show(
                 ui,
-                |ui| render_grabber_controls(ui, &mut batch_resolve_urls),
+                |ui| render_grabber_controls(ui, &mut batch_resolve_urls, &mut cancel_pending_auto_dl),
                 |ui| render_grabber_start_btn(self, ui),
             );
         } else {
             ui.vertical(|ui| {
-                ui.horizontal_wrapped(|ui| render_grabber_controls(ui, &mut batch_resolve_urls));
+                ui.horizontal_wrapped(|ui| {
+                    render_grabber_controls(ui, &mut batch_resolve_urls, &mut cancel_pending_auto_dl);
+                });
                 if selected_count > 0 {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| render_grabber_start_btn(self, ui));
                 }
             });
+        }
+        if cancel_pending_auto_dl {
+            self.pending_auto_download = None;
         }
         if let Some(urls) = batch_resolve_urls {
             self.launch_browser_resolver(urls);

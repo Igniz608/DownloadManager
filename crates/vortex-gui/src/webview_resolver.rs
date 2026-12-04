@@ -67,6 +67,12 @@ const INIT_SCRIPT: &str = r####"
   let autoCaptureTimer = null;
   let ffClicks = 0;
   let ffNextClickAt = 0;
+  let ffFastStarted = false;
+  let ffFallbackMode = false;
+  let dnClicks = 0;
+  let dnNextClickAt = 0;
+  let dnStep2LastPhase = "";
+  let dnStep2PhaseClicks = 0;
 
   function cleanUrl() {
     return window.location.href.split("#")[0];
@@ -157,13 +163,140 @@ const INIT_SCRIPT: &str = r####"
     return host === "fuckingfast.co" || host.endsWith(".fuckingfast.co");
   }
 
+  function isDatanodesPage() {
+    const host = (window.location.hostname || "").toLowerCase();
+    return host === "datanodes.to" || host.endsWith(".datanodes.to");
+  }
+
+  function isVisibleElement(el) {
+    if (!el) return false;
+    try {
+      const st = window.getComputedStyle(el);
+      if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function findDatanodesDirectUrl() {
+    const navRe = /\/(?:login|register|premium|plans|pricing|terms|privacy|tos|dmca|contact|faq|download)(?:[/?#]|$)/i;
+    const extRe = /\.(?:rar|zip|7z|tar|gz|xz|zst|iso|bin|exe|msi|mp4|mkv|avi|mov|mp3|flac|apk|pdf)(?:[?#]|$)/i;
+    const anchors = document.querySelectorAll("a[href]");
+    for (const a of anchors) {
+      if (!isVisibleElement(a)) continue;
+      const rawAttr = (a.getAttribute("href") || "").trim();
+      if (!rawAttr || rawAttr === "#" || rawAttr.startsWith("javascript:")) continue;
+      const href = (a.href || "").trim();
+      if (!/^https?:\/\//i.test(href)) continue;
+      try {
+        const u = new URL(href);
+        const curHost = (window.location.hostname || "").toLowerCase();
+        const linkHost = u.hostname.toLowerCase();
+        if (linkHost === curHost && navRe.test(u.pathname)) continue;
+        if (a.hasAttribute("download") || extRe.test(u.pathname) || (linkHost !== curHost && !/^(?:twitter|x|facebook|t\.me|discord|reddit)\./i.test(linkHost) && /download|file|cdn|dl/i.test(href))) {
+          return href;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function findDatanodesActionButton() {
+    const priority = [
+      document.getElementById("method_free"),
+      document.getElementById("downloadbtn"),
+      document.querySelector("form#downloadForm button[type='submit']"),
+      document.querySelector("form#downloadForm input[type='submit']")
+    ];
+    for (const el of priority) {
+      if (isVisibleElement(el)) return el;
+    }
+    const candidates = document.querySelectorAll("button, input[type='submit'], a");
+    for (const el of candidates) {
+      if (!isVisibleElement(el)) continue;
+      const txt = (el.tagName === "INPUT" ? (el.value || "") : (el.textContent || "")).trim().toLowerCase();
+      if (/^(?:continue|free download|download|start download|create download link)(?:\s*>>)?$/i.test(txt)) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function scrollOnce(el) {
+    if (!el || el.dataset.vortexScrolled === "1") return;
+    el.dataset.vortexScrolled = "1";
+    try {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    } catch (_) {}
+  }
+
+  function isDatanodesCaptchaPending() {
+    const title = (document.title || "").toLowerCase();
+    if (title.includes("just a moment") || title.includes("attention required")) return true;
+    if (document.getElementById("challenge-running") || document.getElementById("challenge-stage")) {
+      return true;
+    }
+    if (isVisibleElement(document.querySelector(".dl-lane-locked"))) {
+      return true;
+    }
+    const dnCaptcha = document.querySelector(".dn-captcha");
+    const tsResp = (document.querySelector('input[name="cf-turnstile-response"]')?.value || "").trim();
+    if (isVisibleElement(dnCaptcha) && !tsResp) {
+      return true;
+    }
+    const extraCaptcha = document.querySelector(".g-recaptcha, .h-captcha, input[name*='captcha' i]");
+    if (isVisibleElement(extraCaptcha)) {
+      const gResp = (document.querySelector('textarea[name="g-recaptcha-response"]')?.value || "").trim();
+      const hResp = (document.querySelector('textarea[name="h-captcha-response"]')?.value || "").trim();
+      if (!gResp && !hResp && !tsResp) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function resolveFuckingFastViaFetch(targetPageUrl, hxPostPath) {
+    const tryPost = async () => {
+      try {
+        const r = await fetch(hxPostPath, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "HX-Request": "true",
+            "HX-Current-URL": targetPageUrl,
+            "Content-Type": "application/x-www-form-urlencoded"
+          }
+        });
+        if (!r.ok) return null;
+        const redir = r.headers.get("HX-Redirect");
+        return redir && /^https?:\/\//i.test(redir.trim()) ? redir.trim() : null;
+      } catch (_) {
+        return null;
+      }
+    };
+    let direct = await tryPost();
+    if (!direct) {
+      try {
+        await fetch(targetPageUrl, { credentials: "same-origin" });
+      } catch (_) {}
+      direct = await tryPost();
+    }
+    return direct;
+  }
+
   function isChallengePage() {
     const title = (document.title || "").toLowerCase();
     if (title.includes("just a moment") || title.includes("attention required")) return true;
     return Boolean(
       document.getElementById("challenge-running") ||
       document.getElementById("challenge-stage") ||
-      document.querySelector(".cf-turnstile, #cf-please-wait, iframe[src*='challenges.cloudflare.com']")
+      document.querySelector(
+        ".cf-turnstile, #cf-please-wait, .g-recaptcha, .h-captcha, [data-sitekey], input[name*='captcha' i], iframe[src*='challenges.cloudflare.com'], iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='turnstile']"
+      )
     );
   }
 
@@ -346,11 +479,139 @@ const INIT_SCRIPT: &str = r####"
         return;
       }
       const btn = document.querySelector("a.link-button[hx-post], a.gay-button");
-      if (btn && ffClicks < 3 && Date.now() >= ffNextClickAt) {
+      if (btn && !ffFastStarted) {
+        ffFastStarted = true;
+        const hxPost = btn.getAttribute("hx-post");
+        if (hxPost) {
+          setStatus("VortexDL: obtendo link direto no FuckingFast...");
+          resolveFuckingFastViaFetch(cleanUrl(), hxPost).then((direct) => {
+            if (direct && !resolved) {
+              resolved = true;
+              const rawTitle = (document.title || "").trim();
+              const fname = rawTitle && !/fuckingfast/i.test(rawTitle) ? rawTitle : null;
+              setStatus("Link direto obtido! Enviando ao VortexDL...");
+              sendIpc({
+                type: "resolved",
+                page_url: cleanUrl(),
+                direct_url: direct,
+                filename: fname,
+                user_agent: navigator.userAgent
+              });
+            } else {
+              ffFallbackMode = true;
+            }
+          });
+          return;
+        }
+        ffFallbackMode = true;
+      }
+      if (btn && ffFallbackMode && ffClicks < 3 && Date.now() >= ffNextClickAt) {
         ffClicks += 1;
-        ffNextClickAt = Date.now() + 1500;
+        ffNextClickAt = Date.now() + 500;
         setStatus(`VortexDL: iniciando download no FuckingFast (clique ${ffClicks})...`);
         try { btn.click(); } catch (_) {}
+      }
+      return;
+    }
+
+    if (isDatanodesPage()) {
+      if (isDatanodesCaptchaPending()) {
+        sawChallenge = true;
+        scrollOnce(document.querySelector(".dn-captcha, .dl-lane-locked"));
+        setStatus("VortexDL: resolva a verificação humana/CAPTCHA acima...");
+        return;
+      }
+      const dnDirect = findDatanodesDirectUrl();
+      if (dnDirect) {
+        resolved = true;
+        setStatus("Link do Datanodes capturado! Enviando ao VortexDL...");
+        sendIpc({
+          type: "resolved",
+          page_url: cleanUrl(),
+          direct_url: dnDirect,
+          filename: null,
+          user_agent: navigator.userAgent
+        });
+        return;
+      }
+      const freeBtn = document.querySelector("button[data-dl-free]");
+      if (isVisibleElement(freeBtn)) {
+        scrollOnce(freeBtn);
+        if (freeBtn.classList.contains("dl-lane-started")) {
+          setStatus("VortexDL: download iniciado no Datanodes...");
+          return;
+        }
+        if (
+          freeBtn.classList.contains("dl-lane-waiting") ||
+          freeBtn.getAttribute("aria-disabled") === "true" ||
+          freeBtn.disabled
+        ) {
+          setStatus("VortexDL: aguardando contador de 5s do Datanodes...");
+          return;
+        }
+        const txt = (freeBtn.textContent || "").toLowerCase();
+        const phase =
+          freeBtn.classList.contains("dn-ready-pulse") ||
+          txt.includes("start download") ||
+          txt.includes("your file is ready")
+            ? "ready"
+            : "press";
+        if (phase !== dnStep2LastPhase) {
+          dnStep2LastPhase = phase;
+          dnStep2PhaseClicks = 0;
+          dnNextClickAt = 0;
+        }
+        if (dnStep2PhaseClicks < 2 && Date.now() >= dnNextClickAt) {
+          dnStep2PhaseClicks += 1;
+          dnNextClickAt = Date.now() + 3000;
+          setStatus(
+            phase === "ready"
+              ? "VortexDL: clicando em Start download no Datanodes..."
+              : "VortexDL: iniciando contagem de 5s no Datanodes..."
+          );
+          try {
+            freeBtn.click();
+          } catch (_) {}
+        }
+        return;
+      }
+      const step1Btn =
+        document.getElementById("method_free") ||
+        document.querySelector("form#downloadForm button[type='submit']") ||
+        findDatanodesActionButton();
+      if (isVisibleElement(step1Btn)) {
+        scrollOnce(step1Btn);
+        const btnText = (
+          step1Btn.tagName === "INPUT" ? step1Btn.value || "" : step1Btn.textContent || ""
+        )
+          .trim()
+          .toLowerCase();
+        const isDisabled =
+          Boolean(step1Btn.disabled) ||
+          step1Btn.getAttribute("aria-disabled") === "true" ||
+          /\b\d+\s*s\b/.test(btnText) ||
+          btnText.includes("unlocks in") ||
+          btnText.includes("wait");
+        if (isDisabled) {
+          setStatus("VortexDL: aguardando contador da Etapa 1 do Datanodes...");
+          return;
+        }
+        if (dnClicks < 2 && Date.now() >= dnNextClickAt) {
+          dnClicks += 1;
+          dnNextClickAt = Date.now() + 2500;
+          setStatus("VortexDL: avançando etapa do Datanodes...");
+          try {
+            if (
+              step1Btn.form &&
+              step1Btn.type === "submit" &&
+              typeof step1Btn.form.requestSubmit === "function"
+            ) {
+              step1Btn.form.requestSubmit(step1Btn);
+            } else {
+              step1Btn.click();
+            }
+          } catch (_) {}
+        }
       }
       return;
     }
@@ -380,6 +641,33 @@ const INIT_SCRIPT: &str = r####"
     }
   }
 
+  window.__vortexFastFuckingFast = async (nextUrlWithHash, remaining) => {
+    const cleanNext = String(nextUrlWithHash || "").split("#")[0];
+    let id = null;
+    try {
+      const m = new URL(cleanNext).pathname.match(/^\/([A-Za-z0-9_-]+)/);
+      if (m) id = m[1];
+    } catch (_) {}
+    if (!id) {
+      sendIpc({ type: "fallback_navigate", page_url: nextUrlWithHash });
+      return;
+    }
+    setStatus(`VortexDL: resolvendo FuckingFast rápido (${remaining} restante(s))...`);
+    await new Promise((r) => setTimeout(r, 120));
+    const direct = await resolveFuckingFastViaFetch(cleanNext, `/f/${id}/go`);
+    if (direct) {
+      sendIpc({
+        type: "resolved",
+        page_url: cleanNext,
+        direct_url: direct,
+        filename: null,
+        user_agent: navigator.userAgent
+      });
+    } else {
+      sendIpc({ type: "fallback_navigate", page_url: nextUrlWithHash });
+    }
+  };
+
   sendIpc({
     type: "hello",
     user_agent: navigator.userAgent
@@ -393,13 +681,23 @@ const INIT_SCRIPT: &str = r####"
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["href", "class"]
+      attributeFilter: ["href", "class", "aria-disabled", "disabled"]
     });
   }
   setInterval(checkPage, 350);
   setTimeout(checkPage, 150);
 })();
 "####;
+
+fn is_fuckingfast_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "fuckingfast.co" || host.ends_with(".fuckingfast.co")
+}
 
 fn collect_webview_cookies_header(webview: &WebView, urls: &[&str]) -> String {
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -491,8 +789,8 @@ pub fn run_resolver_window(port: u16, initial_url: String) {
 
     let window = match WindowBuilder::new()
         .with_title("VortexDL — Verificação Humana / Captcha")
-        .with_inner_size(LogicalSize::new(620.0, 660.0))
-        .with_min_inner_size(LogicalSize::new(420.0, 440.0))
+        .with_inner_size(LogicalSize::new(720.0, 840.0))
+        .with_min_inner_size(LogicalSize::new(480.0, 560.0))
         .build(&event_loop)
     {
         Ok(w) => w,
@@ -555,6 +853,12 @@ pub fn run_resolver_window(port: u16, initial_url: String) {
                     }
                 }
                 if msg.kind == "hello" {
+                    return;
+                }
+                if msg.kind == "fallback_navigate" {
+                    if !msg.page_url.trim().is_empty() {
+                        let _ = webview.load_url(&msg.page_url);
+                    }
                     return;
                 }
                 if in_flight {
@@ -671,6 +975,21 @@ pub fn run_resolver_window(port: u16, initial_url: String) {
                     window.set_title(&format!(
                         "VortexDL — Verificação Humana ({remaining} restante(s))"
                     ));
+                    let same_ff_session = is_fuckingfast_url(&next)
+                        && webview
+                            .url()
+                            .ok()
+                            .is_some_and(|cur| is_fuckingfast_url(&cur));
+                    if same_ff_session {
+                        if let Ok(next_json) = serde_json::to_string(&next) {
+                            let js = format!(
+                                "window.__vortexFastFuckingFast && window.__vortexFastFuckingFast({next_json}, {remaining});"
+                            );
+                            if webview.evaluate_script(&js).is_ok() {
+                                return;
+                            }
+                        }
+                    }
                     let _ = webview.load_url(&next);
                 } else if ok {
                     *control_flow = ControlFlow::Exit;

@@ -4,9 +4,10 @@ use regex::Regex;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use uuid::Uuid;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -1896,31 +1897,179 @@ async fn probe_single_url_smart(
     links
 }
 
-pub async fn probe_grabbed_links(
+/// Builds an immediate placeholder GrabbedLink (in `probing` state) from a raw URL
+/// so the LinkGrabber UI can display and group multi-part batches before network probing finishes.
+pub fn build_probing_placeholder(url: String, headers: HashMap<String, String>) -> GrabbedLink {
+    let raw_name = fallback_filename_from_url(&url);
+    let filename = sanitize_filename(&raw_name);
+    let mp = detect_multipart(&filename);
+    let category = if url.starts_with("magnet:?") {
+        FileCategory::Torrent
+    } else {
+        FileCategory::from_filename(&filename)
+    };
+    let source_site = if url.starts_with("magnet:?") {
+        Some("Magnet".to_string())
+    } else {
+        classify_source_site(&url)
+    };
+    GrabbedLink {
+        id: Uuid::new_v4(),
+        url,
+        filename,
+        size_bytes: None,
+        online: None,
+        probing: true,
+        supports_ranges: false,
+        category,
+        package_key: mp.as_ref().map(|m| m.package_key.clone()),
+        part_number: mp.as_ref().map(|m| m.part_number),
+        part_total: None,
+        source_site,
+        selected: false,
+        headers,
+        error: None,
+    }
+}
+
+fn browser_circuit_breaker_error(links: &[GrabbedLink]) -> Option<String> {
+    if links.len() != 1 || links[0].online != Some(false) {
+        return None;
+    }
+    let err = links[0].error.as_deref()?;
+    let low = err.to_ascii_lowercase();
+    if low.contains("resolver no vortex")
+        || low.contains("resolver no navegador")
+        || low.contains("cloudflare")
+        || low.contains("turnstile")
+        || low.contains("captcha")
+        || low.contains("verificação")
+    {
+        Some(err.to_string())
+    } else {
+        None
+    }
+}
+
+fn links_hit_rate_limit(links: &[GrabbedLink]) -> bool {
+    links.iter().any(|l| {
+        l.error
+            .as_deref()
+            .is_some_and(|e| e.contains("429") || e.contains("503"))
+    })
+}
+
+struct HostProbeState {
+    sem: Arc<Semaphore>,
+    first_probe_done: Arc<AsyncMutex<bool>>,
+    browser_blocked_error: Arc<parking_lot::Mutex<Option<String>>>,
+    rate_limited: Arc<AtomicBool>,
+}
+
+pub async fn probe_grabbed_links_streaming<F>(
     client: &Client,
     urls: Vec<String>,
     headers: HashMap<String, String>,
-) -> Vec<GrabbedLink> {
-    let global_sem = Arc::new(Semaphore::new(6));
-    let mut host_sems: HashMap<String, Arc<Semaphore>> = HashMap::new();
+    on_resolved: F,
+) -> Vec<GrabbedLink>
+where
+    F: Fn(String, Vec<GrabbedLink>) + Send + Sync + 'static,
+{
+    let mut host_counts: HashMap<String, usize> = HashMap::new();
+    for url in &urls {
+        let host_key = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        *host_counts.entry(host_key).or_insert(0) += 1;
+    }
+
+    let global_sem = Arc::new(Semaphore::new(12));
+    let on_resolved = Arc::new(on_resolved);
+    let mut host_states: HashMap<String, Arc<HostProbeState>> = HashMap::new();
     let mut handles = Vec::with_capacity(urls.len());
+
     for url in urls {
         let c = client.clone();
         let h = headers.clone();
         let g_sem = global_sem.clone();
+        let cb = on_resolved.clone();
         let host_key = url::Url::parse(&url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .unwrap_or_default();
-        let h_sem = host_sems
+        let host_count = host_counts.get(&host_key).copied().unwrap_or(1);
+        let gate_first = is_known_file_hoster_host(&host_key) && host_count >= 2;
+        let state = host_states
             .entry(host_key)
-            .or_insert_with(|| Arc::new(Semaphore::new(2)))
+            .or_insert_with(|| {
+                Arc::new(HostProbeState {
+                    sem: Arc::new(Semaphore::new(6)),
+                    first_probe_done: Arc::new(AsyncMutex::new(false)),
+                    browser_blocked_error: Arc::new(parking_lot::Mutex::new(None)),
+                    rate_limited: Arc::new(AtomicBool::new(false)),
+                })
+            })
             .clone();
+
         handles.push(tokio::spawn(async move {
+            let synth_blocked = |msg: String, u: &str, hdrs: &HashMap<String, String>| {
+                let mut item = build_probing_placeholder(u.to_string(), hdrs.clone());
+                item.probing = false;
+                item.online = Some(false);
+                item.error = Some(msg);
+                vec![item]
+            };
+
+            let run_probe = |state: Arc<HostProbeState>, c: Client, u: String, hdrs: HashMap<String, String>| async move {
+                if state.rate_limited.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                let res = probe_single_url_smart(&c, u, hdrs).await;
+                if let Some(msg) = browser_circuit_breaker_error(&res) {
+                    *state.browser_blocked_error.lock() = Some(msg);
+                }
+                if links_hit_rate_limit(&res) {
+                    state.rate_limited.store(true, Ordering::Relaxed);
+                }
+                res
+            };
+
+            if let Some(msg) = state.browser_blocked_error.lock().clone() {
+                let res = synth_blocked(msg, &url, &h);
+                cb(url, res.clone());
+                return res;
+            }
+
+            if gate_first {
+                let mut done_guard = state.first_probe_done.lock().await;
+                if let Some(msg) = state.browser_blocked_error.lock().clone() {
+                    drop(done_guard);
+                    let res = synth_blocked(msg, &url, &h);
+                    cb(url, res.clone());
+                    return res;
+                }
+                if !*done_guard {
+                    let _g = g_sem.acquire_owned().await;
+                    let _h = state.sem.clone().acquire_owned().await;
+                    let res = run_probe(state.clone(), c, url.clone(), h).await;
+                    *done_guard = true;
+                    drop(done_guard);
+                    cb(url, res.clone());
+                    return res;
+                }
+                drop(done_guard);
+            }
+
             let _g = g_sem.acquire_owned().await;
-            let _h = h_sem.acquire_owned().await;
-            let res = probe_single_url_smart(&c, url, h).await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _h = state.sem.clone().acquire_owned().await;
+            let res = if let Some(msg) = state.browser_blocked_error.lock().clone() {
+                synth_blocked(msg, &url, &h)
+            } else {
+                run_probe(state, c, url.clone(), h).await
+            };
+
+            cb(url, res.clone());
             res
         }));
     }
@@ -1938,6 +2087,14 @@ pub async fn probe_grabbed_links(
     }
     assign_package_totals(&mut links);
     links
+}
+
+pub async fn probe_grabbed_links(
+    client: &Client,
+    urls: Vec<String>,
+    headers: HashMap<String, String>,
+) -> Vec<GrabbedLink> {
+    probe_grabbed_links_streaming(client, urls, headers, |_, _| {}).await
 }
 
 pub fn assign_package_totals(links: &mut [GrabbedLink]) {
@@ -2241,5 +2398,44 @@ mod tests {
             fallback_filename_from_url(dn_url),
             "Grand_Theft_Auto_VI_Xbox_Recompile_--_fitgirl-repacks.site_--_.part01.rar"
         );
+    }
+
+    #[test]
+    fn probing_placeholder_extracts_fragment_multipart_and_site() {
+        let ff_url = "https://fuckingfast.co/pz8s3hqei9jc#Grand_Theft_Auto_VI_Xbox_Recompile_--_fitgirl-repacks.site_--_.part01.rar";
+        let ff = build_probing_placeholder(ff_url.to_string(), HashMap::new());
+        assert!(ff.probing);
+        assert_eq!(ff.online, None);
+        assert_eq!(ff.source_site.as_deref(), Some("FuckingFast"));
+        assert_eq!(ff.part_number, Some(1));
+        assert_eq!(
+            ff.filename,
+            "Grand_Theft_Auto_VI_Xbox_Recompile_--_fitgirl-repacks.site_--_.part01.rar"
+        );
+
+        let dn_url = "https://datanodes.to/o53nhl0s2obf/Grand_Theft_Auto_VI_Xbox_Recompile_--_fitgirl-repacks.site_--_.part02.rar";
+        let dn = build_probing_placeholder(dn_url.to_string(), HashMap::new());
+        assert!(dn.probing);
+        assert_eq!(dn.source_site.as_deref(), Some("Datanodes"));
+        assert_eq!(dn.part_number, Some(2));
+    }
+
+    #[test]
+    fn browser_circuit_breaker_triggers_only_on_browser_protection_errors() {
+        let mut blocked = make_link("game.part01.rar");
+        blocked.online = Some(false);
+        blocked.error = Some(
+            "Protegido por verificação/limite no navegador (HTTP 403 Forbidden) — clique em 'Resolver no Vortex'"
+                .to_string(),
+        );
+        assert!(browser_circuit_breaker_error(&[blocked]).is_some());
+
+        let online = make_link("game.part01.rar");
+        assert!(browser_circuit_breaker_error(&[online]).is_none());
+
+        let mut generic_err = make_link("game.part01.rar");
+        generic_err.online = Some(false);
+        generic_err.error = Some("HTTP 500 Internal Server Error".to_string());
+        assert!(browser_circuit_breaker_error(&[generic_err]).is_none());
     }
 }

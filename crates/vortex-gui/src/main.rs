@@ -2,6 +2,7 @@
 
 mod app;
 mod format;
+mod glass;
 mod taskbar;
 mod theme;
 #[cfg(windows)]
@@ -353,11 +354,13 @@ fn main() -> eframe::Result<()> {
     }
 
     let tray = build_tray_icon();
+    let boot_ui_style = manager.settings.read().ui_style;
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 680.0])
             .with_min_inner_size([680.0, 480.0])
+            .with_decorations(boot_ui_style != vortex_core::model::UiStyle::LiquidGlass)
             .with_title("VortexDL — Next-Gen Rust Download Manager"),
         ..Default::default()
     };
@@ -367,7 +370,7 @@ fn main() -> eframe::Result<()> {
         "VortexDL",
         native_options,
         Box::new(move |cc| {
-            let mut app = VortexApp::new(cc, manager, rt_handle, tray);
+            let mut app = VortexApp::new(cc, manager, rt_handle, tray, boot_ui_style);
             if let Some(tab) = initial_tab {
                 app.set_active_tab(tab);
             } else if opened_torrent {

@@ -1,4 +1,4 @@
-use vortex_core::model::{DownloadItem, DownloadStatus};
+use vortex_core::model::{DownloadItem, DownloadStatus, ThemeConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarProgress {
@@ -333,6 +333,109 @@ fn find_main_window_hwnd() -> isize {
     ctx.found
 }
 
+#[allow(dead_code)]
+fn rgb_to_colorref(c: [u8; 4]) -> u32 {
+    (c[0] as u32) | ((c[1] as u32) << 8) | ((c[2] as u32) << 16)
+}
+
+#[cfg(windows)]
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        dwAttribute: u32,
+        pvAttribute: *const std::ffi::c_void,
+        cbAttribute: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+pub fn apply_window_theme(hwnd: isize, theme: &ThemeConfig, borderless_glass: bool) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+    const DWMWCP_ROUND: i32 = 2;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    let dark: i32 = if theme.dark_mode { 1 } else { 0 };
+    let caption_color = rgb_to_colorref(theme.bg_secondary);
+    let text_color = rgb_to_colorref(theme.text_primary);
+    let border_color = rgb_to_colorref(theme.border);
+
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&dark as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        if borderless_glass {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&DWMWCP_ROUND as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&DWMWA_COLOR_NONE as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        } else {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                (&caption_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR,
+                (&text_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+pub fn apply_main_window_theme(theme: &ThemeConfig, borderless_glass: bool) -> bool {
+    let hwnd = find_main_window_hwnd();
+    apply_window_theme(hwnd, theme, borderless_glass)
+}
+
+#[cfg(not(windows))]
+pub fn apply_window_theme(_hwnd: isize, _theme: &ThemeConfig, _borderless_glass: bool) -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+pub fn apply_main_window_theme(_theme: &ThemeConfig, _borderless_glass: bool) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +547,11 @@ mod tests {
             compute_taskbar_progress(&finished_and_seeding),
             TaskbarProgress::None
         );
+    }
+
+    #[test]
+    fn rgb_to_colorref_packs_bgr_order() {
+        assert_eq!(rgb_to_colorref([0x18, 0x18, 0x25, 0xFF]), 0x0025_1818);
+        assert_eq!(rgb_to_colorref([0x12, 0x34, 0x56, 0xFF]), 0x0056_3412);
     }
 }

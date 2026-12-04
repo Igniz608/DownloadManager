@@ -390,6 +390,8 @@ impl ThemeConfig {
             Self::nord(),
             Self::dracula(),
             Self::clean_light(),
+            Self::liquid_glass_light(),
+            Self::liquid_glass_dark(),
         ]
     }
 
@@ -524,6 +526,67 @@ impl ThemeConfig {
             ..Self::obsidian()
         }
     }
+
+    pub fn liquid_glass_light() -> Self {
+        Self {
+            preset_id: "liquid_glass_light".into(),
+            name: "Liquid Glass Light".into(),
+            dark_mode: false,
+            bg_primary: [228, 232, 242, 255],
+            bg_secondary: [242, 245, 252, 255],
+            bg_card: [250, 252, 255, 255],
+            bg_hover: [238, 242, 254, 255],
+            accent: [112, 92, 248, 255],
+            accent_hover: [134, 114, 255, 255],
+            text_primary: [24, 27, 42, 255],
+            text_muted: [102, 110, 134, 255],
+            border: [212, 218, 236, 255],
+            success: [36, 184, 178, 255],
+            warning: [236, 164, 52, 255],
+            error: [235, 87, 108, 255],
+            corner_radius: 16.0,
+            font_scale: 1.0,
+            row_height: 54.0,
+            compact_mode: false,
+            show_segment_bars: true,
+            show_speed_graph: true,
+            sidebar_width: 228.0,
+        }
+    }
+
+    pub fn liquid_glass_dark() -> Self {
+        Self {
+            preset_id: "liquid_glass_dark".into(),
+            name: "Liquid Glass Dark".into(),
+            dark_mode: true,
+            bg_primary: [15, 18, 30, 255],
+            bg_secondary: [24, 28, 46, 255],
+            bg_card: [32, 38, 62, 255],
+            bg_hover: [44, 52, 82, 255],
+            accent: [138, 116, 255, 255],
+            accent_hover: [158, 140, 255, 255],
+            text_primary: [242, 245, 255, 255],
+            text_muted: [150, 160, 188, 255],
+            border: [62, 70, 104, 255],
+            success: [56, 214, 196, 255],
+            warning: [246, 193, 119, 255],
+            error: [243, 118, 146, 255],
+            corner_radius: 16.0,
+            font_scale: 1.0,
+            row_height: 54.0,
+            compact_mode: false,
+            show_segment_bars: true,
+            show_speed_graph: true,
+            sidebar_width: 228.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiStyle {
+    #[default]
+    Classic,
+    LiquidGlass,
 }
 
 fn default_true() -> bool {
@@ -553,6 +616,8 @@ pub struct AppSettings {
     pub use_embedded_webview: bool,
     #[serde(default)]
     pub close_to_tray: CloseToTrayMode,
+    #[serde(default)]
+    pub ui_style: UiStyle,
     pub ipc_port: u16,
     pub ipc_token: String,
     pub yt_dlp_path: Option<String>,
@@ -584,6 +649,7 @@ impl Default for AppSettings {
             grabber_ignore_non_part: true,
             use_embedded_webview: true,
             close_to_tray: CloseToTrayMode::WhenDownloading,
+            ui_style: UiStyle::Classic,
             ipc_port: 17654,
             ipc_token: Uuid::new_v4().to_string(),
             yt_dlp_path: None,
@@ -827,5 +893,22 @@ pub struct CompressionJobSnapshot {
     pub eta_seconds: Option<u64>,
     pub status: CompressionJobStatus,
     pub plan_summary: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_settings_defaults_ui_style_and_includes_liquid_glass_presets() {
+        let json = serde_json::to_string(&AppSettings::default()).unwrap();
+        let without_ui_style = json.replace(r#","ui_style":"Classic""#, "");
+        let parsed: AppSettings = serde_json::from_str(&without_ui_style).unwrap();
+        assert_eq!(parsed.ui_style, UiStyle::Classic);
+
+        let presets = ThemeConfig::presets();
+        assert!(presets.iter().any(|p| p.preset_id == "liquid_glass_light"));
+        assert!(presets.iter().any(|p| p.preset_id == "liquid_glass_dark"));
+    }
 }
 

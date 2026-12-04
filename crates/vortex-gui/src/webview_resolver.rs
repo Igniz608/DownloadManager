@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::platform::windows::WindowExtWindows;
 use tao::window::WindowBuilder;
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
@@ -799,6 +800,9 @@ pub fn run_resolver_window(port: u16, initial_url: String) {
             return;
         }
     };
+
+    let saved_theme = vortex_core::state::load_settings().theme;
+    let _ = crate::taskbar::apply_window_theme(window.hwnd() as isize, &saved_theme, false);
 
     let profile_dir = vortex_core::state::app_data_dir().join("webview_profile");
     let _ = std::fs::create_dir_all(&profile_dir);

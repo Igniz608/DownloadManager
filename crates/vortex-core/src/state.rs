@@ -8,6 +8,32 @@ use std::sync::Mutex;
 static STATE_SAVE_LOCK: Mutex<()> = Mutex::new(());
 static SETTINGS_SAVE_LOCK: Mutex<()> = Mutex::new(());
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_SETTINGS_IO_DIAG: Mutex<Option<SettingsIoDiag>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Default)]
+pub struct SettingsIoDiag {
+    pub last_load_outcome: String,
+    pub last_save_outcome: String,
+    pub portable_detected: bool,
+    pub portable_writable: Option<bool>,
+    pub resolved_dir_kind: String,
+}
+
+pub fn last_settings_io_diag() -> SettingsIoDiag {
+    LAST_SETTINGS_IO_DIAG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+fn update_settings_diag(f: impl FnOnce(&mut SettingsIoDiag)) {
+    let mut g = LAST_SETTINGS_IO_DIAG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let d = g.get_or_insert_with(SettingsIoDiag::default);
+    f(d);
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedState {
@@ -51,12 +77,28 @@ pub fn resolve_app_data_dir(portable_root: Option<&Path>, fallback_base: &Path) 
     if let Some(root) = portable_root {
         let candidate = root.join("data");
         if is_dir_writable(&candidate) {
+            update_settings_diag(|d| {
+                d.portable_detected = true;
+                d.portable_writable = Some(true);
+                d.resolved_dir_kind = "portable_data".to_string();
+            });
             return candidate;
         }
+        update_settings_diag(|d| {
+            d.portable_detected = true;
+            d.portable_writable = Some(false);
+            d.resolved_dir_kind = "portable_fallback_appdata".to_string();
+        });
         tracing::warn!(
             "Diretório portátil {:?} sem permissão de escrita; usando AppData para configurações.",
             candidate
         );
+    } else {
+        update_settings_diag(|d| {
+            d.portable_detected = false;
+            d.portable_writable = None;
+            d.resolved_dir_kind = "appdata".to_string();
+        });
     }
     fallback_base.join("VortexDL")
 }
@@ -160,14 +202,51 @@ fn write_file_atomic_with_retry(path: &Path, contents: &str) -> Result<()> {
 
 pub fn load_settings() -> AppSettings {
     let path = settings_path();
-    load_json_with_retry(&path).unwrap_or_default()
+    let mut loaded: Option<AppSettings> = None;
+    let mut outcome = String::new();
+    for attempt in 0..8 {
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<AppSettings>(&raw) {
+                Ok(parsed) => {
+                    outcome = format!("ok(bytes={},attempt={})", raw.len(), attempt + 1);
+                    loaded = Some(parsed);
+                    break;
+                }
+                Err(_) if attempt < 7 => {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                Err(_) => {
+                    outcome = format!("parse_err(bytes={},attempt={})", raw.len(), attempt + 1);
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                outcome = "not_found_using_default".to_string();
+                break;
+            }
+            Err(_) if attempt < 7 => {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(e) => {
+                outcome = format!("io_err({:?},code={:?})", e.kind(), e.raw_os_error());
+            }
+        }
+    }
+    update_settings_diag(|d| d.last_load_outcome = outcome);
+    loaded.unwrap_or_default()
 }
 
 pub fn save_settings(settings: &AppSettings) -> Result<()> {
     let _guard = SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = settings_path();
     let json = serde_json::to_string_pretty(settings)?;
-    write_file_atomic_with_retry(&path, &json)
+    let res = write_file_atomic_with_retry(&path, &json);
+    update_settings_diag(|d| {
+        d.last_save_outcome = match &res {
+            Ok(()) => format!("ok(bytes={})", json.len()),
+            Err(e) => format!("err({e})"),
+        };
+    });
+    res
 }
 
 pub fn recover_interrupted_downloads(parsed: &mut PersistedState) {
@@ -378,5 +457,14 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn settings_io_diag_records_save_outcome() {
+        let _ = save_settings(&load_settings());
+        let diag = last_settings_io_diag();
+        assert!(!diag.resolved_dir_kind.is_empty());
+        assert!(!diag.last_load_outcome.is_empty());
+        assert!(!diag.last_save_outcome.is_empty());
     }
 }

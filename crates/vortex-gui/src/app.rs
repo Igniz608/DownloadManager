@@ -239,6 +239,8 @@ pub struct VortexApp {
     last_tray_badge: TrayBadgeStatus,
     last_tray_counts: Option<(usize, usize, usize)>,
     taskbar_progress: crate::taskbar::TaskbarProgressController,
+    diagnostics: crate::diagnostics::DiagnosticsRecorder,
+    diagnostic_preview_cache: String,
 }
 
 impl VortexApp {
@@ -277,6 +279,17 @@ impl VortexApp {
         let detected_browsers = detect_installed_browsers();
         let selected_browsers: HashSet<BrowserKind> =
             detected_browsers.iter().map(|b| b.kind).collect();
+
+        let mut diagnostics = crate::diagnostics::DiagnosticsRecorder::new();
+        diagnostics.gl = crate::diagnostics::collect_gl_info(cc.gl.as_deref());
+        diagnostics.record(format!(
+            "boot style={:?} settings_style={:?} preset={} dark={} gl={}",
+            boot_ui_style,
+            settings.ui_style,
+            settings.theme.preset_id,
+            settings.theme.dark_mode,
+            diagnostics.gl.renderer
+        ));
 
         Self {
             manager,
@@ -367,6 +380,8 @@ impl VortexApp {
             last_tray_badge: TrayBadgeStatus::Idle,
             last_tray_counts: None,
             taskbar_progress: crate::taskbar::TaskbarProgressController::new(),
+            diagnostics,
+            diagnostic_preview_cache: String::new(),
         }
     }
 
@@ -646,17 +661,23 @@ impl VortexApp {
         }
     }
 
-    fn persist_settings_or_notify(&self) {
+    fn persist_settings_or_notify(&mut self) {
         if let Err(e) = self.manager.save_current_settings() {
             tracing::error!("Falha ao salvar configurações: {e}");
+            self.diagnostics.record(format!("save_settings error: {e}"));
             self.manager.push_notice(format!(
                 "Aviso: não foi possível salvar configurações ({e})."
             ));
+        } else {
+            let io = vortex_core::state::last_settings_io_diag();
+            self.diagnostics
+                .record(format!("save_settings ok: {}", io.last_save_outcome));
         }
     }
 
     fn switch_ui_style(&mut self, ctx: &egui::Context, new_style: UiStyle) {
-        {
+        let prev_style = self.manager.settings.read().ui_style;
+        let next_preset = {
             let mut s = self.manager.settings.write();
             s.ui_style = new_style;
             if new_style == UiStyle::LiquidGlass
@@ -664,7 +685,12 @@ impl VortexApp {
             {
                 s.theme = ThemeConfig::liquid_glass_light();
             }
-        }
+            s.theme.preset_id.clone()
+        };
+        self.diagnostics.record(format!(
+            "switch_ui_style {:?} -> {:?} preset={}",
+            prev_style, new_style, next_preset
+        ));
         self.persist_settings_or_notify();
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
             new_style != UiStyle::LiquidGlass,
@@ -678,6 +704,7 @@ impl VortexApp {
     }
 
     fn restart_application(&mut self, ctx: &egui::Context) {
+        self.diagnostics.record("restart_application requested");
         self.persist_settings_or_notify();
         self.manager.persist_on_exit();
         if let Ok(exe) = std::env::current_exe() {
@@ -714,16 +741,124 @@ impl VortexApp {
         let drifted = ctx.theme() != expected_egui_theme
             || crate::glass::active_ui_style(ctx) != ui_style;
         if h != self.last_applied_theme_hash || drifted {
+            self.diagnostics.record(format!(
+                "apply_theme_with_style style={:?} preset={} dark={} drifted={}",
+                ui_style, theme.preset_id, theme.dark_mode, drifted
+            ));
             apply_theme_with_style(ctx, &theme, ui_style);
             self.last_applied_theme_hash = h;
             self.window_theme_reapply_frames = self.window_theme_reapply_frames.max(4);
         }
         let borderless_glass = self.boot_ui_style == UiStyle::LiquidGlass;
-        if (h != self.last_applied_window_theme_hash || self.window_theme_reapply_frames > 0)
-            && crate::taskbar::apply_main_window_theme(&theme, borderless_glass)
+        if h != self.last_applied_window_theme_hash || self.window_theme_reapply_frames > 0 {
+            let applied = crate::taskbar::apply_main_window_theme(&theme, borderless_glass);
+            if h != self.last_applied_window_theme_hash {
+                if let Some(wd) = crate::taskbar::last_window_theme_diag() {
+                    self.diagnostics.record(format!(
+                        "dwm_apply visible={} method={} hr20=0x{:08X} cap={:?} swp={} redraw={}",
+                        wd.is_visible,
+                        wd.lookup_method,
+                        wd.hr_dark_mode_20 as u32,
+                        wd.hr_caption_color.map(|x| format!("0x{:08X}", x as u32)),
+                        wd.set_window_pos_ok,
+                        wd.redraw_window_ok
+                    ));
+                }
+            }
+            if applied {
+                self.last_applied_window_theme_hash = h;
+                self.window_theme_reapply_frames =
+                    self.window_theme_reapply_frames.saturating_sub(1);
+            }
+        }
+    }
+
+    fn build_diagnostic_report(&self, ctx: &egui::Context) -> String {
+        let (theme, settings_ui_style) = {
+            let s = self.manager.settings.read();
+            (s.theme.clone(), s.ui_style)
+        };
+        let data_dir = vortex_core::state::app_data_dir();
+        let settings_file = vortex_core::state::settings_path();
+        let settings_meta = std::fs::metadata(&settings_file).ok();
+        let settings_io = vortex_core::state::last_settings_io_diag();
+        let window_diag = crate::taskbar::last_window_theme_diag();
+        let windows_env = crate::diagnostics::collect_windows_env_diag();
+        let updater_tail = crate::diagnostics::read_updater_log_tail(12);
+        let vp = ctx.content_rect();
+
+        crate::diagnostics::build_anonymous_report(&crate::diagnostics::DiagnosticSnapshot {
+            app_version: current_app_version(),
+            portable_mode: is_portable_mode(),
+            app_data_dir: &data_dir,
+            settings_path: &settings_file,
+            settings_exists: settings_meta.is_some(),
+            settings_bytes: settings_meta.map(|m| m.len()),
+            settings_dir_writable: vortex_core::state::is_dir_writable(&data_dir),
+            settings_io: &settings_io,
+            boot_ui_style: self.boot_ui_style,
+            settings_ui_style,
+            active_ui_style: crate::glass::active_ui_style(ctx),
+            egui_theme: ctx.theme(),
+            theme: &theme,
+            reapply_frames_remaining: self.window_theme_reapply_frames,
+            pixels_per_point: ctx.pixels_per_point(),
+            viewport_size: [vp.width(), vp.height()],
+            window_diag: window_diag.as_ref(),
+            windows_env: &windows_env,
+            gl: &self.diagnostics.gl,
+            updater_log_tail: &updater_tail,
+            events: self.diagnostics.events(),
+        })
+    }
+
+    fn copy_diagnostic_report(&mut self, ctx: &egui::Context) {
+        let report = self.build_diagnostic_report(ctx);
+        self.diagnostic_preview_cache = report.clone();
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(report);
+            self.manager
+                .push_notice("Relatório de diagnóstico anônimo copiado para a área de transferência.");
+        } else {
+            self.manager
+                .push_notice("Não foi possível acessar a área de transferência — use 'Salvar Log (.txt)'.");
+        }
+    }
+
+    fn save_diagnostic_report(&mut self, ctx: &egui::Context) {
+        let report = self.build_diagnostic_report(ctx);
+        self.diagnostic_preview_cache = report.clone();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&format!("vortexdl-diagnostico-v{}.txt", current_app_version()))
+            .add_filter("Texto / Markdown", &["txt", "md"])
+            .save_file()
         {
-            self.last_applied_window_theme_hash = h;
-            self.window_theme_reapply_frames = self.window_theme_reapply_frames.saturating_sub(1);
+            match std::fs::write(&path, report) {
+                Ok(()) => self
+                    .manager
+                    .push_notice("Relatório de diagnóstico anônimo salvo com sucesso."),
+                Err(e) => self
+                    .manager
+                    .push_notice(format!("Falha ao salvar diagnóstico: {e}")),
+            }
+        }
+    }
+
+    fn send_diagnostic_to_github(&mut self, ctx: &egui::Context) {
+        let report = self.build_diagnostic_report(ctx);
+        self.diagnostic_preview_cache = report.clone();
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(&report);
+        }
+        let issue_url =
+            crate::diagnostics::build_github_issue_url(current_app_version(), &report);
+        match open::that(&issue_url) {
+            Ok(()) => self.manager.push_notice(
+                "Issue anônima aberta no GitHub (relatório completo também copiado para a área de transferência).",
+            ),
+            Err(e) => self.manager.push_notice(format!(
+                "Não foi possível abrir o navegador ({e}); relatório copiado para a área de transferência."
+            )),
         }
     }
 }
@@ -1141,7 +1276,7 @@ impl VortexApp {
         }
     }
 
-    fn render_top_bar_dropdowns(&self, ui: &mut egui::Ui, theme: &ThemeConfig) {
+    fn render_top_bar_dropdowns(&mut self, ui: &mut egui::Ui, theme: &ThemeConfig) {
         let mut limit_kbps = self.manager.settings.read().speed_limit_kbps;
         let limit_label = if limit_kbps == 0 {
             "Limite: Ilimitado".to_string()
@@ -4696,6 +4831,7 @@ impl VortexApp {
             ui.set_min_width(ui.available_width());
             let mut switch_to: Option<UiStyle> = None;
             let mut do_restart = false;
+            let mut send_diag = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Estilo da Interface:").strong());
                 for st in [UiStyle::Classic, UiStyle::LiquidGlass] {
@@ -4721,6 +4857,13 @@ impl VortexApp {
                         do_restart = true;
                     }
                 }
+                if ui
+                    .button("Enviar Diagnóstico")
+                    .on_hover_text("Envia um relatório técnico 100% anônimo via GitHub Issue")
+                    .clicked()
+                {
+                    send_diag = true;
+                }
             });
             if !is_glass {
                 ui.label(
@@ -4737,6 +4880,9 @@ impl VortexApp {
             if do_restart {
                 self.restart_application(ui.ctx());
             }
+            if send_diag {
+                self.send_diagnostic_to_github(ui.ctx());
+            }
         });
         ui.add_space(10.0);
 
@@ -4749,6 +4895,10 @@ impl VortexApp {
                     ui.button(&preset.name)
                 };
                 if btn.clicked() {
+                    self.diagnostics.record(format!(
+                        "preset_selected id={} dark={}",
+                        preset.preset_id, preset.dark_mode
+                    ));
                     self.manager.settings.write().theme = preset;
                     self.persist_settings_or_notify();
                 }
@@ -5019,6 +5169,48 @@ impl VortexApp {
                 );
                 ui.add_space(8.0);
                 self.render_update_controls(ui, theme);
+            });
+
+        ui.add_space(12.0);
+        crate::glass::card_frame(theme, ui_style, Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Diagnóstico & Logs Anônimos").strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Coleta apenas dados técnicos (versão do Windows, GPU/OpenGL, DWM, persistência de configurações e eventos de tema) — sem nomes de usuário, URLs ou arquivos pessoais.",
+                    )
+                    .small()
+                    .color(to_c32(theme.text_muted)),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if accent_button(ui, "Enviar no GitHub (Anônimo)", theme).clicked() {
+                        self.send_diagnostic_to_github(ui.ctx());
+                    }
+                    if ui.button("Copiar Relatório").clicked() {
+                        self.copy_diagnostic_report(ui.ctx());
+                    }
+                    if ui.button("Salvar Log (.txt)").clicked() {
+                        self.save_diagnostic_report(ui.ctx());
+                    }
+                });
+                ui.add_space(6.0);
+                let resp = ui.collapsing("Pré-visualizar relatório anônimo", |ui| {
+                    if self.diagnostic_preview_cache.is_empty() {
+                        self.diagnostic_preview_cache = self.build_diagnostic_report(ui.ctx());
+                    }
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.diagnostic_preview_cache)
+                            .desired_rows(10)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+                if resp.header_response.clicked() {
+                    self.diagnostic_preview_cache = self.build_diagnostic_report(ui.ctx());
+                }
             });
         });
     }

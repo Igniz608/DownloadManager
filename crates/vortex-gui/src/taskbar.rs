@@ -1,5 +1,37 @@
 use vortex_core::model::{DownloadItem, DownloadStatus, ThemeConfig};
 
+#[derive(Debug, Clone, Default)]
+pub struct WindowThemeDiag {
+    pub apply_count: u64,
+    pub hwnd_found: bool,
+    pub lookup_method: String,
+    pub is_visible: bool,
+    pub borderless_glass: bool,
+    pub dark_mode: bool,
+    pub gwl_style: u32,
+    pub gwl_exstyle: u32,
+    pub hr_dark_mode_20: i32,
+    pub hr_dark_mode_19: Option<i32>,
+    pub hr_corner_pref: i32,
+    pub hr_caption_color: Option<i32>,
+    pub hr_text_color: Option<i32>,
+    pub hr_border_color: i32,
+    pub set_window_pos_ok: bool,
+    pub redraw_window_ok: bool,
+}
+
+static LAST_WINDOW_THEME_DIAG: std::sync::Mutex<Option<WindowThemeDiag>> =
+    std::sync::Mutex::new(None);
+static WINDOW_THEME_APPLY_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn last_window_theme_diag() -> Option<WindowThemeDiag> {
+    LAST_WINDOW_THEME_DIAG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarProgress {
     None,
@@ -284,6 +316,7 @@ unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
     fn GetWindow(hWnd: isize, uCmd: u32) -> isize;
     fn GetWindowTextLengthW(hWnd: isize) -> i32;
+    fn GetWindowLongW(hWnd: isize, nIndex: i32) -> i32;
     fn SetWindowPos(
         hWnd: isize,
         hWndInsertAfter: isize,
@@ -302,14 +335,14 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
-fn find_main_window_hwnd() -> isize {
+fn find_main_window_hwnd_with_method() -> (isize, &'static str) {
     let title: Vec<u16> = "VortexDL — Next-Gen Rust Download Manager"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     let by_title = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
     if by_title != 0 {
-        return by_title;
+        return (by_title, "FindWindowW");
     }
 
     #[repr(C)]
@@ -354,12 +387,19 @@ fn find_main_window_hwnd() -> isize {
         let _ = EnumWindows(enum_proc, (&mut ctx as *mut EnumCtx) as isize);
     }
     if ctx.visible_titled != 0 {
-        ctx.visible_titled
+        (ctx.visible_titled, "EnumWindows_visible_titled")
     } else if ctx.visible_any != 0 {
-        ctx.visible_any
+        (ctx.visible_any, "EnumWindows_visible_any")
+    } else if ctx.any_titled != 0 {
+        (ctx.any_titled, "EnumWindows_any_titled")
     } else {
-        ctx.any_titled
+        (0, "none")
     }
+}
+
+#[cfg(windows)]
+fn find_main_window_hwnd() -> isize {
+    find_main_window_hwnd_with_method().0
 }
 
 #[allow(dead_code)]
@@ -379,9 +419,23 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
-pub fn apply_window_theme(hwnd: isize, theme: &ThemeConfig, borderless_glass: bool) -> bool {
+fn apply_window_theme_diag(
+    hwnd: isize,
+    lookup_method: &str,
+    theme: &ThemeConfig,
+    borderless_glass: bool,
+) -> (bool, WindowThemeDiag) {
+    let apply_count = WINDOW_THEME_APPLY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let mut diag = WindowThemeDiag {
+        apply_count,
+        hwnd_found: hwnd != 0,
+        lookup_method: lookup_method.to_string(),
+        borderless_glass,
+        dark_mode: theme.dark_mode,
+        ..Default::default()
+    };
     if hwnd == 0 {
-        return false;
+        return (false, diag);
     }
     const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -392,6 +446,8 @@ pub fn apply_window_theme(hwnd: isize, theme: &ThemeConfig, borderless_glass: bo
     const DWMWCP_DEFAULT: i32 = 0;
     const DWMWCP_ROUND: i32 = 2;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOZORDER: u32 = 0x0004;
@@ -406,60 +462,64 @@ pub fn apply_window_theme(hwnd: isize, theme: &ThemeConfig, borderless_glass: bo
     let border_color = rgb_to_colorref(theme.border);
 
     unsafe {
-        let hr = DwmSetWindowAttribute(
+        diag.is_visible = IsWindowVisible(hwnd) != 0;
+        diag.gwl_style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        diag.gwl_exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+
+        diag.hr_dark_mode_20 = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&dark as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
         );
-        if hr < 0 {
-            let _ = DwmSetWindowAttribute(
+        if diag.hr_dark_mode_20 < 0 {
+            diag.hr_dark_mode_19 = Some(DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
                 (&dark as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
-            );
+            ));
         }
         if borderless_glass {
-            let _ = DwmSetWindowAttribute(
+            diag.hr_corner_pref = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 (&DWMWCP_ROUND as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
             );
-            let _ = DwmSetWindowAttribute(
+            diag.hr_border_color = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
                 (&DWMWA_COLOR_NONE as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
             );
         } else {
-            let _ = DwmSetWindowAttribute(
+            diag.hr_corner_pref = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 (&DWMWCP_DEFAULT as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
             );
-            let _ = DwmSetWindowAttribute(
+            diag.hr_caption_color = Some(DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_CAPTION_COLOR,
                 (&caption_color as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
+            ));
+            diag.hr_text_color = Some(DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_TEXT_COLOR,
                 (&text_color as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
+            ));
+            diag.hr_border_color = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
                 (&border_color as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
             );
         }
-        let _ = SetWindowPos(
+        diag.set_window_pos_ok = SetWindowPos(
             hwnd,
             0,
             0,
@@ -467,20 +527,28 @@ pub fn apply_window_theme(hwnd: isize, theme: &ThemeConfig, borderless_glass: bo
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-        let _ = RedrawWindow(hwnd, std::ptr::null(), 0, RDW_FRAME | RDW_INVALIDATE);
+        ) != 0;
+        diag.redraw_window_ok =
+            RedrawWindow(hwnd, std::ptr::null(), 0, RDW_FRAME | RDW_INVALIDATE) != 0;
     }
-    true
+    (true, diag)
+}
+
+#[cfg(windows)]
+pub fn apply_window_theme(hwnd: isize, theme: &ThemeConfig, borderless_glass: bool) -> bool {
+    let (ok, _) = apply_window_theme_diag(hwnd, "explicit_hwnd", theme, borderless_glass);
+    ok
 }
 
 #[cfg(windows)]
 pub fn apply_main_window_theme(theme: &ThemeConfig, borderless_glass: bool) -> bool {
-    let hwnd = find_main_window_hwnd();
-    if hwnd == 0 {
-        return false;
-    }
-    apply_window_theme(hwnd, theme, borderless_glass);
-    unsafe { IsWindowVisible(hwnd) != 0 }
+    let (hwnd, method) = find_main_window_hwnd_with_method();
+    let (_, diag) = apply_window_theme_diag(hwnd, method, theme, borderless_glass);
+    let visible = diag.is_visible;
+    *LAST_WINDOW_THEME_DIAG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(diag);
+    hwnd != 0 && visible
 }
 
 #[cfg(not(windows))]

@@ -275,6 +275,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> isize;
     fn IsWindow(hWnd: isize) -> i32;
+    fn IsWindowVisible(hWnd: isize) -> i32;
     fn EnumWindows(
         lpEnumFunc: unsafe extern "system" fn(isize, isize) -> i32,
         lParam: isize,
@@ -283,7 +284,21 @@ unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
     fn GetWindow(hWnd: isize, uCmd: u32) -> isize;
     fn GetWindowTextLengthW(hWnd: isize) -> i32;
-    fn GetWindowLongW(hWnd: isize, nIndex: i32) -> i32;
+    fn SetWindowPos(
+        hWnd: isize,
+        hWndInsertAfter: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: u32,
+    ) -> i32;
+    fn RedrawWindow(
+        hWnd: isize,
+        lprcUpdate: *const std::ffi::c_void,
+        hrgnUpdate: isize,
+        flags: u32,
+    ) -> i32;
 }
 
 #[cfg(windows)]
@@ -300,24 +315,30 @@ fn find_main_window_hwnd() -> isize {
     #[repr(C)]
     struct EnumCtx {
         pid: u32,
-        found: isize,
+        visible_titled: isize,
+        visible_any: isize,
+        any_titled: isize,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
         const GW_OWNER: u32 = 4;
-        const GWL_STYLE: i32 = -16;
-        const WS_CAPTION: i32 = 0x00C0_0000;
         unsafe {
             let ctx = &mut *(lparam as *mut EnumCtx);
             let mut win_pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut win_pid);
-            if win_pid == ctx.pid
-                && GetWindow(hwnd, GW_OWNER) == 0
-                && GetWindowTextLengthW(hwnd) > 0
-                && (GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION) != 0
-            {
-                ctx.found = hwnd;
-                return 0;
+            if win_pid == ctx.pid && GetWindow(hwnd, GW_OWNER) == 0 {
+                let visible = IsWindowVisible(hwnd) != 0;
+                let has_title = GetWindowTextLengthW(hwnd) > 0;
+                if visible && has_title && ctx.visible_titled == 0 {
+                    ctx.visible_titled = hwnd;
+                    return 0;
+                }
+                if visible && ctx.visible_any == 0 {
+                    ctx.visible_any = hwnd;
+                }
+                if has_title && ctx.any_titled == 0 {
+                    ctx.any_titled = hwnd;
+                }
             }
             1
         }
@@ -325,12 +346,20 @@ fn find_main_window_hwnd() -> isize {
 
     let mut ctx = EnumCtx {
         pid: unsafe { GetCurrentProcessId() },
-        found: 0,
+        visible_titled: 0,
+        visible_any: 0,
+        any_titled: 0,
     };
     unsafe {
         let _ = EnumWindows(enum_proc, (&mut ctx as *mut EnumCtx) as isize);
     }
-    ctx.found
+    if ctx.visible_titled != 0 {
+        ctx.visible_titled
+    } else if ctx.visible_any != 0 {
+        ctx.visible_any
+    } else {
+        ctx.any_titled
+    }
 }
 
 #[allow(dead_code)]
@@ -360,8 +389,16 @@ pub fn apply_window_theme(hwnd: isize, theme: &ThemeConfig, borderless_glass: bo
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWA_CAPTION_COLOR: u32 = 35;
     const DWMWA_TEXT_COLOR: u32 = 36;
+    const DWMWCP_DEFAULT: i32 = 0;
     const DWMWCP_ROUND: i32 = 2;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const RDW_INVALIDATE: u32 = 0x0001;
+    const RDW_FRAME: u32 = 0x0400;
 
     let dark: i32 = if theme.dark_mode { 1 } else { 0 };
     let caption_color = rgb_to_colorref(theme.bg_secondary);
@@ -399,6 +436,12 @@ pub fn apply_window_theme(hwnd: isize, theme: &ThemeConfig, borderless_glass: bo
         } else {
             let _ = DwmSetWindowAttribute(
                 hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&DWMWCP_DEFAULT as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
                 DWMWA_CAPTION_COLOR,
                 (&caption_color as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
@@ -416,6 +459,16 @@ pub fn apply_window_theme(hwnd: isize, theme: &ThemeConfig, borderless_glass: bo
                 std::mem::size_of::<u32>() as u32,
             );
         }
+        let _ = SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let _ = RedrawWindow(hwnd, std::ptr::null(), 0, RDW_FRAME | RDW_INVALIDATE);
     }
     true
 }
@@ -423,7 +476,11 @@ pub fn apply_window_theme(hwnd: isize, theme: &ThemeConfig, borderless_glass: bo
 #[cfg(windows)]
 pub fn apply_main_window_theme(theme: &ThemeConfig, borderless_glass: bool) -> bool {
     let hwnd = find_main_window_hwnd();
-    apply_window_theme(hwnd, theme, borderless_glass)
+    if hwnd == 0 {
+        return false;
+    }
+    apply_window_theme(hwnd, theme, borderless_glass);
+    unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
 #[cfg(not(windows))]

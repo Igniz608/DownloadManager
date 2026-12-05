@@ -2,9 +2,12 @@ use crate::model::{AppSettings, DownloadItem, DownloadKind, DownloadPackage, Dow
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 static STATE_SAVE_LOCK: Mutex<()> = Mutex::new(());
+static SETTINGS_SAVE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedState {
@@ -30,14 +33,39 @@ pub fn is_portable_mode() -> bool {
     portable_root_dir().is_some()
 }
 
-pub fn app_data_dir() -> PathBuf {
-    if let Some(root) = portable_root_dir() {
-        return root.join("data");
+pub fn is_dir_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
     }
-    let base = dirs::data_dir()
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".vortex_write_probe.{}.{}", std::process::id(), seq));
+    if std::fs::write(&probe, b"ok").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn resolve_app_data_dir(portable_root: Option<&Path>, fallback_base: &Path) -> PathBuf {
+    if let Some(root) = portable_root {
+        let candidate = root.join("data");
+        if is_dir_writable(&candidate) {
+            return candidate;
+        }
+        tracing::warn!(
+            "Diretório portátil {:?} sem permissão de escrita; usando AppData para configurações.",
+            candidate
+        );
+    }
+    fallback_base.join("VortexDL")
+}
+
+pub fn app_data_dir() -> PathBuf {
+    let fallback_base = dirs::data_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("VortexDL")
+    resolve_app_data_dir(portable_root_dir().as_deref(), &fallback_base)
 }
 
 pub fn bin_dir() -> PathBuf {
@@ -58,6 +86,7 @@ pub fn state_path() -> PathBuf {
     app_data_dir().join("state.json")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_to_string_with_retry(path: &Path) -> Option<String> {
     for attempt in 0..8 {
         match std::fs::read_to_string(path) {
@@ -72,24 +101,73 @@ fn read_to_string_with_retry(path: &Path) -> Option<String> {
     None
 }
 
-pub fn load_settings() -> AppSettings {
-    let path = settings_path();
-    if let Some(raw) = read_to_string_with_retry(&path) {
-        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
-            return parsed;
+fn load_json_with_retry<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    for attempt in 0..8 {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                if let Ok(parsed) = serde_json::from_str::<T>(&raw) {
+                    return Some(parsed);
+                }
+                if attempt < 7 {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) if attempt < 7 => {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(_) => return None,
         }
     }
-    AppSettings::default()
+    None
+}
+
+fn write_file_atomic_with_retry(path: &Path, contents: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("data");
+    let tmp = path.with_file_name(format!("{stem}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, contents)?;
+
+    for attempt in 0..8 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 7 => {
+                std::thread::sleep(std::time::Duration::from_millis(35));
+            }
+            Err(rename_err) => {
+                let _ = std::fs::remove_file(&tmp);
+                for direct_attempt in 0..4 {
+                    match std::fs::write(path, contents) {
+                        Ok(()) => return Ok(()),
+                        Err(_) if direct_attempt < 3 => {
+                            std::thread::sleep(std::time::Duration::from_millis(35));
+                        }
+                        Err(_) => return Err(rename_err.into()),
+                    }
+                }
+                return Err(rename_err.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn load_settings() -> AppSettings {
+    let path = settings_path();
+    load_json_with_retry(&path).unwrap_or_default()
 }
 
 pub fn save_settings(settings: &AppSettings) -> Result<()> {
-    let dir = app_data_dir();
-    std::fs::create_dir_all(&dir)?;
+    let _guard = SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = settings_path();
-    let tmp = dir.join(format!("settings.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(settings)?)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    let json = serde_json::to_string_pretty(settings)?;
+    write_file_atomic_with_retry(&path, &json)
 }
 
 pub fn recover_interrupted_downloads(parsed: &mut PersistedState) {
@@ -128,24 +206,18 @@ pub fn recover_interrupted_downloads(parsed: &mut PersistedState) {
 
 pub fn load_state() -> PersistedState {
     let path = state_path();
-    if let Some(raw) = read_to_string_with_retry(&path) {
-        if let Ok(mut parsed) = serde_json::from_str::<PersistedState>(&raw) {
-            recover_interrupted_downloads(&mut parsed);
-            return parsed;
-        }
+    if let Some(mut parsed) = load_json_with_retry::<PersistedState>(&path) {
+        recover_interrupted_downloads(&mut parsed);
+        return parsed;
     }
     PersistedState::default()
 }
 
 pub fn save_state(state: &PersistedState) -> Result<()> {
     let _guard = STATE_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = app_data_dir();
-    std::fs::create_dir_all(&dir)?;
     let path = state_path();
-    let tmp = dir.join(format!("state.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(state)?)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    let json = serde_json::to_string_pretty(state)?;
+    write_file_atomic_with_retry(&path, &json)
 }
 
 #[cfg(test)]
@@ -251,5 +323,60 @@ mod tests {
         assert_eq!(read_to_string_with_retry(&missing), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_atomic_with_retry_and_load_json_with_retry_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("vortex_atomic_rw_{}", uuid::Uuid::new_v4()));
+        let file = dir.join("settings.json");
+
+        let mut settings = AppSettings::default();
+        settings.ui_style = crate::model::UiStyle::LiquidGlass;
+        settings.theme = crate::model::ThemeConfig::liquid_glass_dark();
+
+        let json = serde_json::to_string_pretty(&settings).unwrap();
+        write_file_atomic_with_retry(&file, &json).unwrap();
+
+        let loaded: AppSettings = load_json_with_retry(&file).expect("should deserialize saved settings");
+        assert_eq!(loaded.ui_style, crate::model::UiStyle::LiquidGlass);
+        assert_eq!(loaded.theme.preset_id, "liquid_glass_dark");
+
+        // Overwrite existing file cleanly without leaving tmp leftovers
+        settings.theme = crate::model::ThemeConfig::catppuccin_mocha();
+        let json2 = serde_json::to_string_pretty(&settings).unwrap();
+        write_file_atomic_with_retry(&file, &json2).unwrap();
+        let loaded2: AppSettings = load_json_with_retry(&file).unwrap();
+        assert_eq!(loaded2.theme.preset_id, "catppuccin_mocha");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_app_data_dir_uses_writable_portable_or_falls_back() {
+        let base = std::env::temp_dir().join(format!("vortex_data_resolve_{}", uuid::Uuid::new_v4()));
+        let portable = base.join("portable");
+        let fallback = base.join("appdata");
+        std::fs::create_dir_all(&portable).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+
+        // Writable portable dir -> uses portable/data
+        assert_eq!(
+            resolve_app_data_dir(Some(&portable), &fallback),
+            portable.join("data")
+        );
+
+        // No portable root -> uses fallback/VortexDL
+        assert_eq!(resolve_app_data_dir(None, &fallback), fallback.join("VortexDL"));
+
+        // Non-dir (file blocking data creation) -> falls back to fallback/VortexDL
+        let blocked = base.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("data"), b"not a dir").unwrap();
+        assert_eq!(
+            resolve_app_data_dir(Some(&blocked), &fallback),
+            fallback.join("VortexDL")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

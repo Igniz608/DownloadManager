@@ -283,11 +283,15 @@ fn main() -> eframe::Result<()> {
         )
         .try_init();
 
-    let cli_args: Vec<String> = std::env::args()
+    let mut cli_args: Vec<String> = std::env::args()
         .skip(1)
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty())
         .collect();
+
+    if let Some(parent_pid) = parse_wait_pid_arg(&mut cli_args) {
+        wait_for_parent_pid(parent_pid);
+    }
 
     #[cfg(windows)]
     if cli_args.first().is_some_and(|a| a == "--webview-resolver") {
@@ -384,6 +388,32 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+fn parse_wait_pid_arg(args: &mut Vec<String>) -> Option<u32> {
+    let idx = args.iter().position(|a| a.starts_with("--wait-pid="))?;
+    let flag = args.remove(idx);
+    flag.strip_prefix("--wait-pid=")?.parse::<u32>().ok()
+}
+
+#[cfg(windows)]
+fn wait_for_parent_pid(pid: u32) {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    unsafe extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if !handle.is_null() {
+            let _ = WaitForSingleObject(handle, 8000);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_parent_pid(_pid: u32) {}
+
 #[cfg(windows)]
 struct RunningInstanceMutex(*mut std::ffi::c_void);
 
@@ -413,4 +443,21 @@ fn create_running_instance_mutex() -> RunningInstanceMutex {
     let name: Vec<u16> = "Local\\VortexDLRunningMutex\0".encode_utf16().collect();
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     RunningInstanceMutex(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_wait_pid_arg;
+
+    #[test]
+    fn parse_wait_pid_arg_extracts_and_removes_flag() {
+        let mut args = vec![
+            "--tab=settings".to_string(),
+            "--wait-pid=4242".to_string(),
+            "https://example.com".to_string(),
+        ];
+        assert_eq!(parse_wait_pid_arg(&mut args), Some(4242));
+        assert_eq!(args, vec!["--tab=settings", "https://example.com"]);
+        assert_eq!(parse_wait_pid_arg(&mut args), None);
+    }
 }

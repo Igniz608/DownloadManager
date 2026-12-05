@@ -356,6 +356,7 @@ pub struct ExtractorProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeConfig {
     pub preset_id: String,
     pub name: String,
@@ -379,6 +380,12 @@ pub struct ThemeConfig {
     pub show_segment_bars: bool,
     pub show_speed_graph: bool,
     pub sidebar_width: f32,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self::obsidian()
+    }
 }
 
 impl ThemeConfig {
@@ -602,6 +609,7 @@ pub enum CloseToTrayMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub default_download_dir: PathBuf,
     pub categorize_into_subfolders: bool,
@@ -909,6 +917,16 @@ mod tests {
         let presets = ThemeConfig::presets();
         assert!(presets.iter().any(|p| p.preset_id == "liquid_glass_light"));
         assert!(presets.iter().any(|p| p.preset_id == "liquid_glass_dark"));
+    }
+
+    #[test]
+    fn partial_settings_json_preserves_ui_style_and_theme_fields() {
+        let partial = r#"{"ui_style":"LiquidGlass","theme":{"preset_id":"liquid_glass_dark","dark_mode":true}}"#;
+        let parsed: AppSettings = serde_json::from_str(partial).unwrap();
+        assert_eq!(parsed.ui_style, UiStyle::LiquidGlass);
+        assert_eq!(parsed.theme.preset_id, "liquid_glass_dark");
+        assert!(parsed.theme.dark_mode);
+        assert_eq!(parsed.max_concurrent_downloads, AppSettings::default().max_concurrent_downloads);
     }
 }
 

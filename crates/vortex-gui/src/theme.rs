@@ -190,7 +190,8 @@ pub fn apply_theme_with_style(ctx: &egui::Context, theme: &ThemeConfig, ui_style
     } else {
         egui::Theme::Light
     };
-    ctx.set_style_of(egui_theme, style);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
     ctx.set_theme(egui_theme);
 }
 
@@ -203,11 +204,13 @@ mod tests {
         let ctx = egui::Context::default();
         let theme = ThemeConfig::catppuccin_mocha();
         apply_theme(&ctx, &theme);
-        let style = ctx.style_of(egui::Theme::Dark);
-        assert_eq!(style.visuals.widgets.open.bg_fill, to_c32(theme.bg_hover));
-        assert_eq!(style.visuals.widgets.open.weak_bg_fill, to_c32(theme.bg_hover));
-        assert_eq!(style.visuals.widgets.open.bg_stroke.color, to_c32(theme.accent));
-        assert_eq!(style.visuals.widgets.open.fg_stroke.color, to_c32(theme.text_primary));
+        for slot in [egui::Theme::Dark, egui::Theme::Light] {
+            let style = ctx.style_of(slot);
+            assert_eq!(style.visuals.widgets.open.bg_fill, to_c32(theme.bg_hover));
+            assert_eq!(style.visuals.widgets.open.weak_bg_fill, to_c32(theme.bg_hover));
+            assert_eq!(style.visuals.widgets.open.bg_stroke.color, to_c32(theme.accent));
+            assert_eq!(style.visuals.widgets.open.fg_stroke.color, to_c32(theme.text_primary));
+        }
     }
 
     #[test]
@@ -218,16 +221,19 @@ mod tests {
         ] {
             let ctx = egui::Context::default();
             apply_theme_with_style(&ctx, &theme, UiStyle::LiquidGlass);
-            let style = ctx.style_of(expected_egui_theme);
-            assert_eq!(style.visuals.widgets.noninteractive.bg_stroke, Stroke::NONE);
-            assert_eq!(style.visuals.widgets.inactive.bg_stroke, Stroke::NONE);
-            assert_eq!(style.visuals.widgets.hovered.bg_stroke, Stroke::NONE);
-            assert_eq!(style.visuals.widgets.active.bg_stroke, Stroke::NONE);
-            assert_eq!(style.visuals.widgets.open.bg_stroke, Stroke::NONE);
-            assert_eq!(style.visuals.window_stroke, Stroke::NONE);
-            assert_eq!(style.visuals.selection.stroke, Stroke::NONE);
-            assert_eq!(style.visuals.widgets.inactive.corner_radius, CornerRadius::same(16));
-            assert_eq!(style.visuals.window_corner_radius, CornerRadius::same(18));
+            assert_eq!(ctx.theme(), expected_egui_theme);
+            for slot in [egui::Theme::Dark, egui::Theme::Light] {
+                let style = ctx.style_of(slot);
+                assert_eq!(style.visuals.widgets.noninteractive.bg_stroke, Stroke::NONE);
+                assert_eq!(style.visuals.widgets.inactive.bg_stroke, Stroke::NONE);
+                assert_eq!(style.visuals.widgets.hovered.bg_stroke, Stroke::NONE);
+                assert_eq!(style.visuals.widgets.active.bg_stroke, Stroke::NONE);
+                assert_eq!(style.visuals.widgets.open.bg_stroke, Stroke::NONE);
+                assert_eq!(style.visuals.window_stroke, Stroke::NONE);
+                assert_eq!(style.visuals.selection.stroke, Stroke::NONE);
+                assert_eq!(style.visuals.widgets.inactive.corner_radius, CornerRadius::same(16));
+                assert_eq!(style.visuals.window_corner_radius, CornerRadius::same(18));
+            }
         }
     }
 }

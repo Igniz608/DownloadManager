@@ -228,6 +228,7 @@ pub struct VortexApp {
 
     last_applied_theme_hash: u64,
     last_applied_window_theme_hash: u64,
+    window_theme_reapply_frames: u8,
     boot_ui_style: UiStyle,
     last_api_card_height: f32,
     did_initial_viewport_clamp: bool,
@@ -355,6 +356,7 @@ impl VortexApp {
             show_update_modal: false,
             last_applied_theme_hash: 0,
             last_applied_window_theme_hash: 0,
+            window_theme_reapply_frames: 5,
             boot_ui_style,
             last_api_card_height: 96.0,
             did_initial_viewport_clamp: false,
@@ -644,7 +646,16 @@ impl VortexApp {
         }
     }
 
-    fn switch_ui_style(&mut self, new_style: UiStyle) {
+    fn persist_settings_or_notify(&self) {
+        if let Err(e) = self.manager.save_current_settings() {
+            tracing::error!("Falha ao salvar configurações: {e}");
+            self.manager.push_notice(format!(
+                "Aviso: não foi possível salvar configurações ({e})."
+            ));
+        }
+    }
+
+    fn switch_ui_style(&mut self, ctx: &egui::Context, new_style: UiStyle) {
         {
             let mut s = self.manager.settings.write();
             s.ui_style = new_style;
@@ -654,34 +665,26 @@ impl VortexApp {
                 s.theme = ThemeConfig::liquid_glass_light();
             }
         }
-        let _ = self.manager.save_current_settings();
-        if new_style != self.boot_ui_style {
-            self.manager.push_notice(
-                "Estilo alterado — clique em 'Reiniciar' no topo para aplicar a moldura da janela.",
-            );
-        }
+        self.persist_settings_or_notify();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
+            new_style != UiStyle::LiquidGlass,
+        ));
+        self.boot_ui_style = new_style;
+        self.last_applied_theme_hash = 0;
+        self.last_applied_window_theme_hash = 0;
+        self.window_theme_reapply_frames = 6;
+        self.sync_theme(ctx);
+        ctx.request_repaint();
     }
 
     fn restart_application(&mut self, ctx: &egui::Context) {
-        let _ = self.manager.save_current_settings();
+        self.persist_settings_or_notify();
         self.manager.persist_on_exit();
-        #[cfg(windows)]
         if let Ok(exe) = std::env::current_exe() {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let pid = std::process::id();
-            let exe_ps = exe.to_string_lossy().replace('\'', "''");
-            let ps_cmd = format!(
-                "Wait-Process -Id {pid} -Timeout 8 -ErrorAction SilentlyContinue; Start-Process -FilePath '{exe_ps}'"
-            );
-            let _ = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-                .creation_flags(CREATE_NO_WINDOW)
+            let _ = std::process::Command::new(exe)
+                .arg(format!("--wait-pid={pid}"))
                 .spawn();
-        }
-        #[cfg(not(windows))]
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).spawn();
         }
         self.quit_requested = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -703,15 +706,24 @@ impl VortexApp {
             UiStyle::LiquidGlass => 2u64,
         };
         h = h.wrapping_mul(1099511628211);
-        if h != self.last_applied_theme_hash {
+        let expected_egui_theme = if theme.dark_mode {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        let drifted = ctx.theme() != expected_egui_theme
+            || crate::glass::active_ui_style(ctx) != ui_style;
+        if h != self.last_applied_theme_hash || drifted {
             apply_theme_with_style(ctx, &theme, ui_style);
             self.last_applied_theme_hash = h;
+            self.window_theme_reapply_frames = self.window_theme_reapply_frames.max(4);
         }
         let borderless_glass = self.boot_ui_style == UiStyle::LiquidGlass;
-        if h != self.last_applied_window_theme_hash
+        if (h != self.last_applied_window_theme_hash || self.window_theme_reapply_frames > 0)
             && crate::taskbar::apply_main_window_theme(&theme, borderless_glass)
         {
             self.last_applied_window_theme_hash = h;
+            self.window_theme_reapply_frames = self.window_theme_reapply_frames.saturating_sub(1);
         }
     }
 }
@@ -729,6 +741,7 @@ impl Drop for VortexApp {
 
 impl eframe::App for VortexApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_theme(ctx);
         self.handle_tray_events(ctx);
         self.poll_pending_auto_download();
         self.sync_tray_badge();
@@ -1167,7 +1180,7 @@ impl VortexApp {
                         .clicked()
                     {
                         self.manager.settings.write().theme = preset;
-                        let _ = self.manager.save_current_settings();
+                        self.persist_settings_or_notify();
                     }
                 }
                 let custom = self.manager.settings.read().custom_themes.clone();
@@ -1177,7 +1190,7 @@ impl VortexApp {
                         .clicked()
                     {
                         self.manager.settings.write().theme = ct;
-                        let _ = self.manager.save_current_settings();
+                        self.persist_settings_or_notify();
                     }
                 }
             });
@@ -4712,14 +4725,14 @@ impl VortexApp {
             if !is_glass {
                 ui.label(
                     RichText::new(
-                        "O modo Liquid Glass usa janela sem bordas nativas, relevo translúcido e botões em cápsula (requer reiniciar ao alternar a moldura).",
+                        "O modo Liquid Glass usa janela sem bordas nativas, relevo translúcido e botões em cápsula com troca instantânea.",
                     )
                     .small()
                     .color(to_c32(theme.text_muted)),
                 );
             }
             if let Some(st) = switch_to {
-                self.switch_ui_style(st);
+                self.switch_ui_style(ui.ctx(), st);
             }
             if do_restart {
                 self.restart_application(ui.ctx());
@@ -4737,7 +4750,7 @@ impl VortexApp {
                 };
                 if btn.clicked() {
                     self.manager.settings.write().theme = preset;
-                    let _ = self.manager.save_current_settings();
+                    self.persist_settings_or_notify();
                 }
             }
         });
@@ -4821,7 +4834,7 @@ impl VortexApp {
             }
         }
         if changed {
-            let _ = self.manager.save_current_settings();
+            self.persist_settings_or_notify();
         }
         });
     }
@@ -4981,7 +4994,7 @@ impl VortexApp {
                 });
         }
         if changed {
-            let _ = self.manager.save_current_settings();
+            self.persist_settings_or_notify();
         }
 
         ui.add_space(12.0);

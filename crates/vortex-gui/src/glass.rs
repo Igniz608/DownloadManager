@@ -171,6 +171,7 @@ pub fn paint_ambient_backdrop(painter: &egui::Painter, rect: Rect, theme: &Theme
     painter.add(egui::Shape::mesh(mesh));
 }
 
+#[allow(dead_code)]
 pub fn rounded_rect_gradient_mesh(
     rect: Rect,
     radius: f32,
@@ -242,48 +243,58 @@ pub fn paint_glass_pill_bg(
     painter: &egui::Painter,
     rect: Rect,
     radius: f32,
-    fill_left: Color32,
+    _fill_left: Color32,
     fill_mid: Color32,
-    fill_right: Color32,
+    _fill_right: Color32,
     glow: Option<Color32>,
     dark_mode: bool,
     hovered: bool,
 ) {
     let cr = CornerRadius::same(radius.round().clamp(4.0, 24.0) as u8);
 
-    if let Some(gc) = glow {
-        let glow_alpha = if hovered { 68 } else { 44 };
-        let glow_rect = rect.translate(egui::vec2(0.0, 4.0)).expand(1.5);
-        painter.rect_filled(
-            glow_rect,
-            CornerRadius::same((radius + 2.0).round().clamp(4.0, 26.0) as u8),
-            Color32::from_rgba_unmultiplied(gc.r(), gc.g(), gc.b(), glow_alpha),
-        );
+    let shadow = if let Some(gc) = glow {
+        Shadow {
+            offset: [0, 3],
+            blur: if hovered { 18 } else { 14 },
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(
+                gc.r(),
+                gc.g(),
+                gc.b(),
+                if hovered { 86 } else { 52 },
+            ),
+        }
     } else {
-        let shadow_alpha = if dark_mode { 44 } else if hovered { 22 } else { 15 };
-        let shadow_rect = rect.translate(egui::vec2(0.0, 3.0)).expand(0.5);
-        painter.rect_filled(
-            shadow_rect,
-            cr,
-            Color32::from_black_alpha(shadow_alpha),
-        );
-    }
+        Shadow {
+            offset: [0, 3],
+            blur: if hovered { 14 } else { 10 },
+            spread: 0,
+            color: Color32::from_black_alpha(if dark_mode {
+                64
+            } else if hovered {
+                26
+            } else {
+                16
+            }),
+        }
+    };
+    painter.add(shadow.as_shape(rect, cr));
 
-    let mesh = rounded_rect_gradient_mesh(rect, radius, fill_left, fill_mid, fill_right);
-    painter.add(egui::Shape::mesh(mesh));
+    // Use egui's feathered rect tessellator so capsule edges are anti-aliased and smooth.
+    painter.rect_filled(rect, cr, fill_mid);
 
-    // Specular glass highlight on the top half
+    // Subtle specular glass highlight on the top half, inset cleanly from the outer edge.
     let top_rect = Rect::from_min_max(
-        rect.min.lerp(rect.max, 0.0) + egui::vec2(1.5, 1.0),
-        Pos2::new(rect.right() - 1.5, rect.center().y),
+        rect.min + egui::vec2(2.0, 1.5),
+        Pos2::new(rect.right() - 2.0, rect.center().y),
     );
     if top_rect.width() > 4.0 && top_rect.height() > 2.0 {
-        let sheen_alpha = if dark_mode { 14 } else { 54 };
+        let sheen_alpha = if dark_mode { 16 } else { 52 };
         painter.rect_filled(
             top_rect,
             CornerRadius {
-                nw: cr.nw.saturating_sub(1),
-                ne: cr.ne.saturating_sub(1),
+                nw: cr.nw.saturating_sub(2),
+                ne: cr.ne.saturating_sub(2),
                 sw: 6,
                 se: 6,
             },
@@ -364,13 +375,17 @@ pub fn glass_button(
 }
 
 pub fn glass_secondary_button(ui: &mut Ui, text: &str, theme: &ThemeConfig) -> egui::Response {
-    let base = to_c32(theme.bg_card);
-    let fill = Color32::from_rgba_unmultiplied(
-        base.r(),
-        base.g(),
-        base.b(),
-        if theme.dark_mode { 195 } else { 225 },
-    );
+    let base = to_c32(theme.bg_hover);
+    let fill = if theme.dark_mode {
+        Color32::from_rgba_unmultiplied(
+            base.r().saturating_add(10),
+            base.g().saturating_add(12),
+            base.b().saturating_add(18),
+            210,
+        )
+    } else {
+        Color32::from_rgba_unmultiplied(230, 236, 248, 232)
+    };
     glass_button(
         ui,
         text,
@@ -484,12 +499,14 @@ pub fn glass_window_control_btn(
             to_c32(theme.text_primary)
         };
         let p = ui.painter();
-        let shadow_alpha = if theme.dark_mode { 34 } else { 14 };
-        p.circle_filled(
-            rect.center() + egui::vec2(0.0, 1.5),
-            13.0,
-            Color32::from_black_alpha(shadow_alpha),
-        );
+        let shadow_alpha = if theme.dark_mode { 40 } else { 16 };
+        let ctrl_shadow = Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: Color32::from_black_alpha(shadow_alpha),
+        };
+        p.add(ctrl_shadow.as_shape(rect, CornerRadius::same(13)));
         p.circle_filled(rect.center(), 13.0, bg);
 
         let c = rect.center();

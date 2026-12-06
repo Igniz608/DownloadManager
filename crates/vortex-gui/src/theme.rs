@@ -55,9 +55,14 @@ pub fn apply_theme_with_style(ctx: &egui::Context, theme: &ThemeConfig, ui_style
     };
     visuals.extreme_bg_color = if is_glass {
         if theme.dark_mode {
-            Color32::from_rgba_unmultiplied(bg_card.r(), bg_card.g(), bg_card.b(), 210)
+            Color32::from_rgba_unmultiplied(
+                bg_hover.r().saturating_add(6),
+                bg_hover.g().saturating_add(8),
+                bg_hover.b().saturating_add(12),
+                220,
+            )
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 240)
+            Color32::from_rgba_unmultiplied(234, 239, 249, 242)
         }
     } else {
         bg_primary
@@ -71,14 +76,24 @@ pub fn apply_theme_with_style(ctx: &egui::Context, theme: &ThemeConfig, ui_style
 
     if is_glass {
         let glass_idle_fill = if theme.dark_mode {
-            Color32::from_rgba_unmultiplied(bg_card.r(), bg_card.g(), bg_card.b(), 182)
+            Color32::from_rgba_unmultiplied(
+                bg_hover.r().saturating_add(12),
+                bg_hover.g().saturating_add(14),
+                bg_hover.b().saturating_add(20),
+                215,
+            )
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+            Color32::from_rgba_unmultiplied(228, 234, 246, 235)
         };
         let glass_hover_fill = if theme.dark_mode {
-            Color32::from_rgba_unmultiplied(bg_hover.r(), bg_hover.g(), bg_hover.b(), 224)
+            Color32::from_rgba_unmultiplied(
+                bg_hover.r().saturating_add(24),
+                bg_hover.g().saturating_add(26),
+                bg_hover.b().saturating_add(36),
+                238,
+            )
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 248)
+            Color32::from_rgba_unmultiplied(214, 224, 242, 248)
         };
 
         visuals.selection.stroke = Stroke::NONE;
@@ -104,7 +119,9 @@ pub fn apply_theme_with_style(ctx: &egui::Context, theme: &ThemeConfig, ui_style
         visuals.widgets.active.bg_fill = accent;
         visuals.widgets.active.weak_bg_fill = accent;
         visuals.widgets.active.bg_stroke = Stroke::NONE;
-        visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+        // egui's `Visuals::strong_text_color()` reads `widgets.active.fg_stroke.color`,
+        // so it must match `text_primary` to keep `.strong()` labels legible in light themes.
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5, text_primary);
         visuals.widgets.active.corner_radius = cr;
 
         visuals.widgets.open.bg_fill = glass_hover_fill;
@@ -145,7 +162,7 @@ pub fn apply_theme_with_style(ctx: &egui::Context, theme: &ThemeConfig, ui_style
         visuals.widgets.active.bg_fill = accent;
         visuals.widgets.active.weak_bg_fill = accent;
         visuals.widgets.active.bg_stroke = Stroke::new(1.2, accent);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5, text_primary);
         visuals.widgets.active.corner_radius = cr;
 
         visuals.widgets.open.bg_fill = bg_hover;
@@ -234,6 +251,29 @@ mod tests {
                 assert_eq!(style.visuals.widgets.inactive.corner_radius, CornerRadius::same(16));
                 assert_eq!(style.visuals.window_corner_radius, CornerRadius::same(18));
             }
+        }
+    }
+
+    #[test]
+    fn liquid_glass_light_and_dark_keep_strong_text_and_checkboxes_legible() {
+        for theme in [ThemeConfig::clean_light(), ThemeConfig::obsidian()] {
+            let ctx = egui::Context::default();
+            apply_theme_with_style(&ctx, &theme, UiStyle::LiquidGlass);
+            let slot = if theme.dark_mode {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            };
+            let style = ctx.style_of(slot);
+            assert_eq!(style.visuals.strong_text_color(), to_c32(theme.text_primary));
+            let card_rgb = (theme.bg_card[0], theme.bg_card[1], theme.bg_card[2]);
+            let idle = style.visuals.widgets.inactive.bg_fill;
+            assert_ne!(
+                (idle.r(), idle.g(), idle.b()),
+                card_rgb,
+                "inactive checkbox/widget fill must differ from card fill in theme {}",
+                theme.preset_id
+            );
         }
     }
 }

@@ -397,8 +397,6 @@ impl ThemeConfig {
             Self::nord(),
             Self::dracula(),
             Self::clean_light(),
-            Self::liquid_glass_light(),
-            Self::liquid_glass_dark(),
         ]
     }
 
@@ -915,8 +913,8 @@ mod tests {
         assert_eq!(parsed.ui_style, UiStyle::Classic);
 
         let presets = ThemeConfig::presets();
-        assert!(presets.iter().any(|p| p.preset_id == "liquid_glass_light"));
-        assert!(presets.iter().any(|p| p.preset_id == "liquid_glass_dark"));
+        assert_eq!(presets.len(), 6);
+        assert!(!presets.iter().any(|p| p.preset_id.starts_with("liquid_glass_")));
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod app;
 mod diagnostics;
 mod format;
 mod glass;
+mod silicone;
 mod taskbar;
 mod theme;
 #[cfg(windows)]
@@ -365,7 +366,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 680.0])
             .with_min_inner_size([680.0, 480.0])
-            .with_decorations(boot_ui_style != vortex_core::model::UiStyle::LiquidGlass)
+            .with_decorations(!boot_ui_style.is_frameless())
             .with_title("VortexDL — Next-Gen Rust Download Manager"),
         ..Default::default()
     };

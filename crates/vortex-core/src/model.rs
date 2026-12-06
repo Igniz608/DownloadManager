@@ -397,6 +397,7 @@ impl ThemeConfig {
             Self::nord(),
             Self::dracula(),
             Self::clean_light(),
+            Self::mint_clay(),
         ]
     }
 
@@ -585,6 +586,33 @@ impl ThemeConfig {
             sidebar_width: 228.0,
         }
     }
+
+    pub fn mint_clay() -> Self {
+        Self {
+            preset_id: "mint_clay".into(),
+            name: "Mint Clay".into(),
+            dark_mode: false,
+            bg_primary: [238, 234, 226, 255],
+            bg_secondary: [225, 220, 211, 255],
+            bg_card: [249, 246, 240, 255],
+            bg_hover: [232, 227, 218, 255],
+            accent: [158, 228, 200, 255],
+            accent_hover: [138, 218, 185, 255],
+            text_primary: [38, 35, 32, 255],
+            text_muted: [99, 94, 88, 255],
+            border: [210, 204, 195, 255],
+            success: [158, 228, 200, 255],
+            warning: [246, 226, 153, 255],
+            error: [243, 166, 166, 255],
+            corner_radius: 14.0,
+            font_scale: 1.0,
+            row_height: 60.0,
+            compact_mode: false,
+            show_segment_bars: true,
+            show_speed_graph: true,
+            sidebar_width: 215.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -592,6 +620,19 @@ pub enum UiStyle {
     #[default]
     Classic,
     LiquidGlass,
+    SoftSilicone,
+}
+
+impl UiStyle {
+    pub const ALL: [Self; 3] = [Self::Classic, Self::LiquidGlass, Self::SoftSilicone];
+
+    pub const fn is_frameless(self) -> bool {
+        matches!(self, Self::LiquidGlass | Self::SoftSilicone)
+    }
+
+    pub const fn is_modern(self) -> bool {
+        matches!(self, Self::LiquidGlass | Self::SoftSilicone)
+    }
 }
 
 fn default_true() -> bool {
@@ -913,8 +954,12 @@ mod tests {
         assert_eq!(parsed.ui_style, UiStyle::Classic);
 
         let presets = ThemeConfig::presets();
-        assert_eq!(presets.len(), 6);
+        assert_eq!(presets.len(), 7);
         assert!(!presets.iter().any(|p| p.preset_id.starts_with("liquid_glass_")));
+        let mint = presets.iter().find(|p| p.preset_id == "mint_clay").expect("mint_clay preset");
+        assert_eq!(mint.bg_primary, [238, 234, 226, 255]);
+        assert_eq!(mint.bg_card, [249, 246, 240, 255]);
+        assert_eq!(mint.accent, [158, 228, 200, 255]);
     }
 
     #[test]

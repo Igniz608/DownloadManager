@@ -17,6 +17,7 @@ pub fn ui_style_label(style: UiStyle) -> &'static str {
     match style {
         UiStyle::Classic => "Clássica",
         UiStyle::LiquidGlass => "Liquid Glass",
+        UiStyle::SoftSilicone => "Soft Silicone",
     }
 }
 
@@ -75,6 +76,7 @@ pub fn card_frame(theme: &ThemeConfig, style: UiStyle, margin: Margin) -> Frame 
                 .shadow(glass_shadow(theme, 32, 10, 92, 24))
                 .inner_margin(margin)
         }
+        UiStyle::SoftSilicone => crate::silicone::silicone_card_frame(theme, margin),
     }
 }
 
@@ -93,6 +95,19 @@ pub fn floating_panel_frame(theme: &ThemeConfig, margin: Margin, radius: u8) -> 
         .corner_radius(CornerRadius::same(radius))
         .shadow(glass_shadow(theme, 28, 8, 84, 22))
         .inner_margin(margin)
+}
+
+pub fn floating_panel_frame_for_style(
+    theme: &ThemeConfig,
+    style: UiStyle,
+    margin: Margin,
+    radius: u8,
+) -> Frame {
+    match style {
+        UiStyle::SoftSilicone => crate::silicone::silicone_panel_frame(theme, margin),
+        UiStyle::LiquidGlass => floating_panel_frame(theme, margin, radius),
+        UiStyle::Classic => card_frame(theme, UiStyle::Classic, margin),
+    }
 }
 
 pub fn paint_ambient_backdrop(painter: &egui::Painter, rect: Rect, theme: &ThemeConfig) {

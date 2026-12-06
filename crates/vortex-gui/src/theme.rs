@@ -31,50 +31,104 @@ pub fn apply_theme_with_style(ctx: &egui::Context, theme: &ThemeConfig, ui_style
     let text_muted = to_c32(theme.text_muted);
     let border = to_c32(theme.border);
     let is_glass = ui_style == UiStyle::LiquidGlass;
-    let cr = if is_glass {
+    let is_silicone = ui_style == UiStyle::SoftSilicone;
+    let cr = if is_glass || is_silicone {
         CornerRadius::same(16)
     } else {
         CornerRadius::same(theme.corner_radius.round().clamp(0.0, 24.0) as u8)
     };
-    let window_cr = if is_glass {
+    let window_cr = if is_glass || is_silicone {
         CornerRadius::same(18)
     } else {
         cr
     };
 
-    visuals.panel_fill = bg_primary;
-    visuals.window_fill = if is_glass {
-        Color32::from_rgba_unmultiplied(
-            bg_secondary.r(),
-            bg_secondary.g(),
-            bg_secondary.b(),
-            if theme.dark_mode { 232 } else { 244 },
-        )
+    if is_silicone {
+        let pal = crate::silicone::SiliconePalette::from_theme(theme);
+        visuals.panel_fill = pal.bg;
+        visuals.window_fill = pal.surface_elevated;
+        visuals.extreme_bg_color = pal.recessed;
+        visuals.faint_bg_color = pal.surface;
+        visuals.override_text_color = Some(pal.text_primary);
+        visuals.selection.bg_fill =
+            Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 145);
+        visuals.selection.stroke = Stroke::NONE;
+        visuals.slider_trailing_fill = true;
+
+        visuals.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
+        visuals.widgets.noninteractive.weak_bg_fill = pal.surface;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text_muted);
+        visuals.widgets.noninteractive.corner_radius = cr;
+
+        visuals.widgets.inactive.bg_fill = pal.recessed;
+        visuals.widgets.inactive.weak_bg_fill = pal.recessed;
+        visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text_primary);
+        visuals.widgets.inactive.corner_radius = cr;
+
+        visuals.widgets.hovered.bg_fill = pal.surface_elevated;
+        visuals.widgets.hovered.weak_bg_fill = pal.surface_elevated;
+        visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.2, pal.text_primary);
+        visuals.widgets.hovered.corner_radius = cr;
+
+        visuals.widgets.active.bg_fill = pal.accent;
+        visuals.widgets.active.weak_bg_fill = pal.accent;
+        visuals.widgets.active.bg_stroke = Stroke::NONE;
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5, pal.text_primary);
+        visuals.widgets.active.corner_radius = cr;
+
+        visuals.widgets.open.bg_fill = pal.surface_elevated;
+        visuals.widgets.open.weak_bg_fill = pal.surface_elevated;
+        visuals.widgets.open.bg_stroke = Stroke::NONE;
+        visuals.widgets.open.fg_stroke = Stroke::new(1.2, pal.text_primary);
+        visuals.widgets.open.corner_radius = cr;
+
+        let soft_shadow = Shadow {
+            offset: [2, 8],
+            blur: 24,
+            spread: 0,
+            color: pal.outer_shadow_mid,
+        };
+        visuals.window_corner_radius = window_cr;
+        visuals.window_stroke = Stroke::NONE;
+        visuals.window_shadow = soft_shadow;
+        visuals.popup_shadow = soft_shadow;
     } else {
-        bg_secondary
-    };
-    visuals.extreme_bg_color = if is_glass {
-        if theme.dark_mode {
+        visuals.panel_fill = bg_primary;
+        visuals.window_fill = if is_glass {
             Color32::from_rgba_unmultiplied(
-                bg_hover.r().saturating_add(6),
-                bg_hover.g().saturating_add(8),
-                bg_hover.b().saturating_add(12),
-                220,
+                bg_secondary.r(),
+                bg_secondary.g(),
+                bg_secondary.b(),
+                if theme.dark_mode { 232 } else { 244 },
             )
         } else {
-            Color32::from_rgba_unmultiplied(234, 239, 249, 242)
-        }
-    } else {
-        bg_primary
-    };
-    visuals.faint_bg_color = bg_card;
-    visuals.override_text_color = Some(text_primary);
-    visuals.selection.bg_fill =
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140);
-    visuals.selection.stroke = Stroke::new(1.0, accent);
-    visuals.slider_trailing_fill = true;
+            bg_secondary
+        };
+        visuals.extreme_bg_color = if is_glass {
+            if theme.dark_mode {
+                Color32::from_rgba_unmultiplied(
+                    bg_hover.r().saturating_add(6),
+                    bg_hover.g().saturating_add(8),
+                    bg_hover.b().saturating_add(12),
+                    220,
+                )
+            } else {
+                Color32::from_rgba_unmultiplied(234, 239, 249, 242)
+            }
+        } else {
+            bg_primary
+        };
+        visuals.faint_bg_color = bg_card;
+        visuals.override_text_color = Some(text_primary);
+        visuals.selection.bg_fill =
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140);
+        visuals.selection.stroke = Stroke::new(1.0, accent);
+        visuals.slider_trailing_fill = true;
 
-    if is_glass {
+        if is_glass {
         let glass_idle_fill = if theme.dark_mode {
             Color32::from_rgba_unmultiplied(
                 bg_hover.r().saturating_add(12),
@@ -179,6 +233,7 @@ pub fn apply_theme_with_style(ctx: &egui::Context, theme: &ThemeConfig, ui_style
             spread: 0,
             color: Color32::from_black_alpha(90),
         };
+        }
     }
 
     let mut style = Style::default();
@@ -193,7 +248,11 @@ pub fn apply_theme_with_style(ctx: &egui::Context, theme: &ThemeConfig, ui_style
         (TextStyle::Monospace, FontId::monospace(12.5 * s)),
     ]
     .into();
-    if is_glass {
+    if is_silicone {
+        style.spacing.item_spacing = egui::vec2(7.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        style.spacing.window_margin = Margin::same(10);
+    } else if is_glass {
         style.spacing.item_spacing = egui::vec2(10.0, 7.0);
         style.spacing.button_padding = egui::vec2(13.0, 7.0);
         style.spacing.window_margin = Margin::same(10);
@@ -274,6 +333,31 @@ mod tests {
                 "inactive checkbox/widget fill must differ from card fill in theme {}",
                 theme.preset_id
             );
+        }
+    }
+
+    #[test]
+    fn soft_silicone_style_derives_matte_palette_for_all_themes() {
+        for theme in ThemeConfig::presets() {
+            let ctx = egui::Context::default();
+            apply_theme_with_style(&ctx, &theme, UiStyle::SoftSilicone);
+            let slot = if theme.dark_mode {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            };
+            let style = ctx.style_of(slot);
+            let pal = crate::silicone::SiliconePalette::from_theme(&theme);
+            assert_eq!(style.visuals.panel_fill, pal.bg);
+            assert_eq!(style.visuals.extreme_bg_color, pal.recessed);
+            assert_eq!(style.visuals.strong_text_color(), pal.text_primary);
+            assert_eq!(style.visuals.widgets.inactive.corner_radius, CornerRadius::same(16));
+            assert_eq!(style.visuals.window_corner_radius, CornerRadius::same(18));
+            assert_eq!(style.visuals.widgets.inactive.bg_stroke, Stroke::NONE);
+            assert_eq!(style.visuals.widgets.hovered.bg_stroke, Stroke::NONE);
+            assert_eq!(style.visuals.widgets.active.bg_stroke, Stroke::NONE);
+            assert_eq!(style.visuals.widgets.open.bg_stroke, Stroke::NONE);
+            assert_eq!(style.visuals.window_stroke, Stroke::NONE);
         }
     }
 }

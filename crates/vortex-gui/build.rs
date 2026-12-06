@@ -52,9 +52,50 @@ fn embed_windows_icon(out_dir: &Path) {
         .trim_start_matches(r"\\?\")
         .replace('\\', "/");
 
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
+    let mut parts = pkg_ver
+        .split('.')
+        .map(|p| p.trim().parse::<u16>().unwrap_or(0));
+    let (maj, min, pat) = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(1),
+        parts.next().unwrap_or(0),
+    );
+    let rc_content = format!(
+        "1 ICON \"{icon_rc_path}\"\n\
+         1 VERSIONINFO\n\
+         FILEVERSION {maj},{min},{pat},0\n\
+         PRODUCTVERSION {maj},{min},{pat},0\n\
+         FILEFLAGSMASK 0x3fL\n\
+         FILEFLAGS 0x0L\n\
+         FILEOS 0x40004L\n\
+         FILETYPE 0x1L\n\
+         FILESUBTYPE 0x0L\n\
+         BEGIN\n\
+           BLOCK \"StringFileInfo\"\n\
+           BEGIN\n\
+             BLOCK \"040904B0\"\n\
+             BEGIN\n\
+               VALUE \"CompanyName\", \"Igniz608\\0\"\n\
+               VALUE \"FileDescription\", \"VortexDL\\0\"\n\
+               VALUE \"FileVersion\", \"{pkg_ver}\\0\"\n\
+               VALUE \"InternalName\", \"VortexDL\\0\"\n\
+               VALUE \"OriginalFilename\", \"vortex-gui.exe\\0\"\n\
+               VALUE \"ProductName\", \"VortexDL\\0\"\n\
+               VALUE \"ProductVersion\", \"{pkg_ver}\\0\"\n\
+             END\n\
+           END\n\
+           BLOCK \"VarFileInfo\"\n\
+           BEGIN\n\
+             VALUE \"Translation\", 0x0409, 1200\n\
+           END\n\
+         END\n"
+    );
+
     let rc_path = out_dir.join("vortexdl_icon.rc");
     let res_obj_path = out_dir.join("vortexdl_icon.o");
-    if fs::write(&rc_path, format!("1 ICON \"{icon_rc_path}\"\n")).is_err() {
+    if fs::write(&rc_path, rc_content).is_err() {
         return;
     }
 

@@ -680,10 +680,8 @@ impl VortexApp {
         let next_preset = {
             let mut s = self.manager.settings.write();
             s.ui_style = new_style;
-            if new_style == UiStyle::LiquidGlass
-                && !s.theme.preset_id.starts_with("liquid_glass_")
-            {
-                s.theme = ThemeConfig::liquid_glass_light();
+            if let Some(next_theme) = resolve_style_switch_theme(new_style, &s.theme) {
+                s.theme = next_theme;
             }
             s.theme.preset_id.clone()
         };
@@ -701,6 +699,24 @@ impl VortexApp {
         self.window_theme_reapply_frames = 6;
         self.sync_theme(ctx);
         ctx.request_repaint();
+    }
+
+    fn apply_theme_preset(&mut self, ctx: &egui::Context, preset: ThemeConfig) {
+        let cur_style = self.manager.settings.read().ui_style;
+        let target_style = resolve_preset_target_style(cur_style, &preset);
+        self.diagnostics.record(format!(
+            "preset_selected id={} dark={} style={:?}->{:?}",
+            preset.preset_id, preset.dark_mode, cur_style, target_style
+        ));
+        self.manager.settings.write().theme = preset;
+        if target_style != cur_style {
+            self.switch_ui_style(ctx, target_style);
+        } else {
+            self.persist_settings_or_notify();
+            self.window_theme_reapply_frames = self.window_theme_reapply_frames.max(4);
+            self.sync_theme(ctx);
+            ctx.request_repaint();
+        }
     }
 
     fn restart_application(&mut self, ctx: &egui::Context) {
@@ -1314,8 +1330,7 @@ impl VortexApp {
                         .selectable_label(preset.preset_id == theme.preset_id, &preset.name)
                         .clicked()
                     {
-                        self.manager.settings.write().theme = preset;
-                        self.persist_settings_or_notify();
+                        self.apply_theme_preset(ui.ctx(), preset);
                     }
                 }
                 let custom = self.manager.settings.read().custom_themes.clone();
@@ -4895,12 +4910,7 @@ impl VortexApp {
                     ui.button(&preset.name)
                 };
                 if btn.clicked() {
-                    self.diagnostics.record(format!(
-                        "preset_selected id={} dark={}",
-                        preset.preset_id, preset.dark_mode
-                    ));
-                    self.manager.settings.write().theme = preset;
-                    self.persist_settings_or_notify();
+                    self.apply_theme_preset(ui.ctx(), preset);
                 }
             }
         });
@@ -7393,6 +7403,43 @@ mod tests {
     use crate::theme::apply_theme;
 
     #[test]
+    fn liquid_glass_presets_sync_ui_style_automatically() {
+        assert_eq!(
+            resolve_preset_target_style(UiStyle::Classic, &ThemeConfig::liquid_glass_dark()),
+            UiStyle::LiquidGlass
+        );
+        assert_eq!(
+            resolve_preset_target_style(UiStyle::Classic, &ThemeConfig::liquid_glass_light()),
+            UiStyle::LiquidGlass
+        );
+        assert_eq!(
+            resolve_preset_target_style(UiStyle::LiquidGlass, &ThemeConfig::nord()),
+            UiStyle::LiquidGlass
+        );
+        assert_eq!(
+            resolve_preset_target_style(UiStyle::Classic, &ThemeConfig::nord()),
+            UiStyle::Classic
+        );
+
+        assert_eq!(
+            resolve_style_switch_theme(UiStyle::LiquidGlass, &ThemeConfig::nord())
+                .map(|t| t.preset_id),
+            Some("liquid_glass_light".to_string())
+        );
+        assert_eq!(
+            resolve_style_switch_theme(UiStyle::Classic, &ThemeConfig::liquid_glass_dark())
+                .map(|t| t.preset_id),
+            Some("obsidian".to_string())
+        );
+        assert_eq!(
+            resolve_style_switch_theme(UiStyle::Classic, &ThemeConfig::liquid_glass_light())
+                .map(|t| t.preset_id),
+            Some("clean_light".to_string())
+        );
+        assert!(resolve_style_switch_theme(UiStyle::Classic, &ThemeConfig::nord()).is_none());
+    }
+
+    #[test]
     fn initial_viewport_clamp_fits_1366x768_and_never_touches_maximized() {
         let monitor = Vec2::new(1366.0, 768.0);
         let oversized_inner = egui::Rect::from_min_size(egui::pos2(100.0, 39.0), Vec2::new(1240.0, 760.0));
@@ -8011,6 +8058,32 @@ fn make_delete_download_entry(item: &DownloadItem) -> DeleteDownloadEntry {
         is_torrent_dir: item.kind == DownloadKind::Torrent && item.file_path == item.save_dir,
         torrent_file_count,
         is_active: item.status.is_active(),
+    }
+}
+
+fn resolve_preset_target_style(current_style: UiStyle, preset: &ThemeConfig) -> UiStyle {
+    if preset.preset_id.starts_with("liquid_glass_") {
+        UiStyle::LiquidGlass
+    } else {
+        current_style
+    }
+}
+
+fn resolve_style_switch_theme(
+    new_style: UiStyle,
+    current_theme: &ThemeConfig,
+) -> Option<ThemeConfig> {
+    match new_style {
+        UiStyle::LiquidGlass if !current_theme.preset_id.starts_with("liquid_glass_") => {
+            Some(ThemeConfig::liquid_glass_light())
+        }
+        UiStyle::Classic if current_theme.preset_id == "liquid_glass_dark" => {
+            Some(ThemeConfig::obsidian())
+        }
+        UiStyle::Classic if current_theme.preset_id == "liquid_glass_light" => {
+            Some(ThemeConfig::clean_light())
+        }
+        _ => None,
     }
 }
 

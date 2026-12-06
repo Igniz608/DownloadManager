@@ -1914,19 +1914,22 @@ impl VortexApp {
                                 match &upd_snapshot {
                                     AppUpdateStatus::Available(info) => {
                                         if collapsed {
-                                            if crate::silicone::silicone_icon_button(
-                                                ui,
-                                                &pal,
-                                                crate::silicone::SiliconeIcon::Update,
-                                                30.0,
-                                                true,
-                                                None,
-                                                &format!("Atualizar para v{}", info.latest_version),
-                                            )
-                                            .clicked()
-                                            {
-                                                self.show_update_modal = true;
-                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(((ui.available_width() - 34.0) * 0.5).max(0.0));
+                                                if crate::silicone::silicone_icon_button(
+                                                    ui,
+                                                    &pal,
+                                                    crate::silicone::SiliconeIcon::Update,
+                                                    34.0,
+                                                    true,
+                                                    None,
+                                                    &format!("Atualizar para v{}", info.latest_version),
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.show_update_modal = true;
+                                                }
+                                            });
                                         } else if crate::silicone::silicone_pill_button(
                                             ui,
                                             &pal,
@@ -1942,19 +1945,22 @@ impl VortexApp {
                                     }
                                     _ => {
                                         if collapsed {
-                                            if crate::silicone::silicone_icon_button(
-                                                ui,
-                                                &pal,
-                                                crate::silicone::SiliconeIcon::Update,
-                                                30.0,
-                                                false,
-                                                None,
-                                                &format!("VortexDL v{ver} — Verificar atualização"),
-                                            )
-                                            .clicked()
-                                            {
-                                                self.trigger_update_check(true);
-                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(((ui.available_width() - 34.0) * 0.5).max(0.0));
+                                                if crate::silicone::silicone_icon_button(
+                                                    ui,
+                                                    &pal,
+                                                    crate::silicone::SiliconeIcon::Update,
+                                                    34.0,
+                                                    false,
+                                                    None,
+                                                    &format!("VortexDL v{ver} — Verificar atualização"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.trigger_update_check(true);
+                                                }
+                                            });
                                         } else if crate::silicone::silicone_pill_button(
                                             ui,
                                             &pal,
@@ -6327,7 +6333,7 @@ impl VortexApp {
                     .max_height(modal_max_h)
                     .show(ui, |ui| {
                 ui.label("URL (HTTP/HTTPS ou Magnet):");
-                ui.horizontal(|ui| {
+                centered_wrap_row(ui, 10.0, 8.0, |ui| {
                     let url_w = (ui.available_width() - 78.0).max(180.0);
                     let resp = styled_text_edit(
                         ui,
@@ -6376,7 +6382,7 @@ impl VortexApp {
                     theme,
                 );
 
-                ui.horizontal(|ui| {
+                centered_wrap_row(ui, 10.0, 8.0, |ui| {
                     ui.label("Salvar em:");
                     styled_text_edit(
                         ui,
@@ -6404,8 +6410,8 @@ impl VortexApp {
                 );
 
                 if detected_media.is_none() {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    centered_wrap_row(ui, 10.0, 8.0, |ui| {
                         styled_toggle(ui, &mut self.new_http_auto_extract, "Auto-extrair", theme);
                         ui.label("Senha (opcional):");
                         styled_text_edit(
@@ -6713,7 +6719,7 @@ impl VortexApp {
                 let mut save_only = false;
                 let mut save_and_extract = false;
 
-                ui.horizontal(|ui| {
+                centered_wrap_row(ui, 10.0, 8.0, |ui| {
                     let resp = styled_text_edit(
                         ui,
                         "pw_edit_input",
@@ -6810,7 +6816,7 @@ impl VortexApp {
             .show(ctx, |ui| {
                 ui.set_min_width(460.0);
                 ui.label("Link Magnet ou caminho do arquivo .torrent:");
-                ui.horizontal(|ui| {
+                centered_wrap_row(ui, 10.0, 8.0, |ui| {
                     styled_text_edit(ui, "new_torrent_src", &mut self.new_torrent_source, "", 350.0, false, theme);
                     if styled_button(ui, "Arquivo .torrent", theme).clicked() {
                         if let Some(p) = rfd::FileDialog::new()
@@ -6821,7 +6827,8 @@ impl VortexApp {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                centered_wrap_row(ui, 10.0, 8.0, |ui| {
                     ui.label("Salvar em:");
                     styled_text_edit(ui, "new_torrent_dir", &mut self.new_torrent_dir, "", 300.0, false, theme);
                     if styled_button(ui, "Procurar", theme).clicked() {
@@ -7282,7 +7289,7 @@ impl VortexApp {
                     ui.add_space(8.0);
                 }
 
-                ui.horizontal(|ui| {
+                centered_wrap_row(ui, 10.0, 8.0, |ui| {
                     ui.label("Vídeo:");
                     styled_text_edit(
                         ui,

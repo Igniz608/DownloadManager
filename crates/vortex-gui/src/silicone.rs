@@ -1164,7 +1164,12 @@ pub fn silicone_dropdown<R>(
             ScrollArea::vertical()
                 .max_height(260.0)
                 .auto_shrink([false, true])
-                .show(ui, |ui| add_contents(ui))
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    let res = add_contents(ui);
+                    ui.add_space(10.0);
+                    res
+                })
                 .inner
         })
         .map(|ir| ir.inner)

@@ -1,4 +1,8 @@
 use crate::format::{format_bytes, format_duration, format_eta, format_speed};
+use crate::i18n::{
+    ResolvedLang, detect_system_language, language_option_label, language_short_code,
+    resolve_language, tr, tr_category, tr_priority, tr_status,
+};
 use crate::theme::{apply_theme_with_style, from_c32, to_c32};
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
@@ -24,7 +28,7 @@ use vortex_core::state::is_portable_mode;
 use vortex_core::manager::{DownloadManager, ManagerSnapshot, default_torrent_dir_from_settings};
 use vortex_core::media_engine::plan_video_compression;
 use vortex_core::model::{
-    CloseToTrayMode, CompressionJobSnapshot, DownloadId, DownloadItem, DownloadKind,
+    AppLanguage, CloseToTrayMode, CompressionJobSnapshot, DownloadId, DownloadItem, DownloadKind,
     DownloadStatus, ExtractorKind, ExtractorProfile, FileCategory, MAX_DOWNLOAD_PRIORITY,
     MIN_DOWNLOAD_PRIORITY, MediaProbeResult, NewDownloadRequest, NewMediaRequest, PackageId,
     ThemeConfig, UiStyle, VideoCompressionCodec, VideoCompressionLevel, VideoProbeInfo,
@@ -253,6 +257,7 @@ impl VortexApp {
         boot_ui_style: UiStyle,
     ) -> Self {
         let settings = manager.settings.read().clone();
+        crate::silicone::register_icon_font(&cc.egui_ctx);
         apply_theme_with_style(&cc.egui_ctx, &settings.theme, settings.ui_style);
 
         let repaint_ctx = cc.egui_ctx.clone();
@@ -663,6 +668,10 @@ impl VortexApp {
         }
     }
 
+    fn lang(&self) -> ResolvedLang {
+        resolve_language(self.manager.settings.read().language)
+    }
+
     fn persist_settings_or_notify(&mut self) {
         if let Err(e) = self.manager.save_current_settings() {
             tracing::error!("Falha ao salvar configurações: {e}");
@@ -742,6 +751,7 @@ impl VortexApp {
             UiStyle::Classic => 1u64,
             UiStyle::LiquidGlass => 2u64,
             UiStyle::SoftSilicone => 3u64,
+            UiStyle::SoftSilicone2 => 4u64,
         };
         h = h.wrapping_mul(1099511628211);
         let expected_egui_theme = if theme.dark_mode {
@@ -953,7 +963,9 @@ impl eframe::App for VortexApp {
 
         let central_fill = match ui_style {
             UiStyle::LiquidGlass => Color32::TRANSPARENT,
-            UiStyle::SoftSilicone => crate::silicone::SiliconePalette::from_theme(&theme).bg,
+            UiStyle::SoftSilicone | UiStyle::SoftSilicone2 => {
+                crate::silicone::SiliconePalette::from_theme_and_style(&theme, ui_style).bg
+            }
             UiStyle::Classic => to_c32(theme.bg_primary),
         };
         let central_margin = if ui_style.is_modern() {
@@ -969,6 +981,7 @@ impl eframe::App for VortexApp {
                     .inner_margin(central_margin),
             )
             .show(ui, |ui| {
+                crate::silicone::paint_theme_texture(ui.ctx(), ui.painter(), ui.max_rect(), &theme);
                 self.render_clipboard_banner(ui, &theme);
                 self.render_notices_bar(ui, &snap, &theme);
 
@@ -1048,13 +1061,14 @@ impl VortexApp {
         theme: &ThemeConfig,
         ui_style: UiStyle,
     ) -> f32 {
+        let lang = self.lang();
         let is_glass = ui_style == UiStyle::LiquidGlass;
-        let is_silicone = ui_style == UiStyle::SoftSilicone;
+        let is_silicone = ui_style.is_silicone();
         let is_modern = ui_style.is_modern();
         let outer_frame = if is_modern {
             Frame::new()
                 .fill(if is_silicone {
-                    crate::silicone::SiliconePalette::from_theme(theme).bg
+                    crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style).bg
                 } else {
                     Color32::TRANSPARENT
                 })
@@ -1075,11 +1089,12 @@ impl VortexApp {
         let top_resp = egui::Panel::top("top_bar")
             .frame(outer_frame)
             .show(ui, |ui| {
+                crate::silicone::paint_theme_texture(ui.ctx(), ui.painter(), ui.max_rect(), theme);
                 if is_modern {
                     crate::glass::floating_panel_frame_for_style(
                         theme,
                         ui_style,
-                        Margin::symmetric(14, if is_silicone { 7 } else { 9 }),
+                        Margin::symmetric(14, if is_silicone { 8 } else { 9 }),
                         18,
                     )
                     .show(
@@ -1088,6 +1103,8 @@ impl VortexApp {
                             let mut do_restart = false;
                             let needs_restart = ui_style != self.boot_ui_style;
                             let frameless = self.boot_ui_style.is_frameless();
+                            let avail_w = ui.available_width();
+                            let inline_dropdowns = avail_w >= 1240.0 && !is_glass;
 
                             // Row 1: actions on the left (wrapped within bounded width),
                             // restart + vector window controls pinned top-right
@@ -1103,6 +1120,10 @@ impl VortexApp {
                                 frameless,
                                 |ui| {
                                     self.render_top_bar_left(ui, theme, ui_style);
+                                    if inline_dropdowns {
+                                        ui.add_space(6.0);
+                                        self.render_top_bar_dropdowns(ui, theme);
+                                    }
                                 },
                                 |ui| {
                                     if frameless {
@@ -1118,7 +1139,7 @@ impl VortexApp {
                                             crate::glass::WindowControlKind::Maximize
                                         };
                                         if is_silicone {
-                                            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                                            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
                                             if crate::silicone::silicone_window_control_btn(
                                                 ui,
                                                 &pal,
@@ -1192,7 +1213,7 @@ impl VortexApp {
                                         ui.add_space(4.0);
                                     }
                                     if needs_restart
-                                        && accent_button(ui, "Reiniciar", theme)
+                                        && accent_button(ui, tr(lang, "Reiniciar"), theme)
                                             .on_hover_text("Reinicia o VortexDL para aplicar a moldura da janela")
                                             .clicked()
                                     {
@@ -1215,19 +1236,21 @@ impl VortexApp {
                                 }
                             }
 
-                            ui.add_space(if is_silicone { 4.0 } else { 5.0 });
-                            // Row 2: left-to-right utility bar (speed + non-shifting dropdowns)
-                            ui.horizontal_wrapped(|ui| {
-                                if is_glass {
-                                    draw_speed_monitor_pill(
-                                        ui,
-                                        snap.total_download_bps,
-                                        snap.total_upload_bps,
-                                        theme,
-                                    );
-                                }
-                                self.render_top_bar_dropdowns(ui, theme);
-                            });
+                            if !inline_dropdowns {
+                                ui.add_space(if is_silicone { 4.0 } else { 5.0 });
+                                // Row 2: left-to-right utility bar (speed + non-shifting dropdowns)
+                                ui.horizontal_wrapped(|ui| {
+                                    if is_glass {
+                                        draw_speed_monitor_pill(
+                                            ui,
+                                            snap.total_download_bps,
+                                            snap.total_upload_bps,
+                                            theme,
+                                        );
+                                    }
+                                    self.render_top_bar_dropdowns(ui, theme);
+                                });
+                            }
 
                             if do_restart {
                                 self.restart_application(ui.ctx());
@@ -1262,8 +1285,9 @@ impl VortexApp {
     }
 
     fn render_top_bar_left(&mut self, ui: &mut egui::Ui, theme: &ThemeConfig, ui_style: UiStyle) {
+        let lang = self.lang();
         let is_glass = ui_style == UiStyle::LiquidGlass;
-        let is_silicone = ui_style == UiStyle::SoftSilicone;
+        let is_silicone = ui_style.is_silicone();
         let nav_btn = |ui: &mut Ui, label: &str| {
             if is_glass {
                 crate::glass::glass_secondary_button(ui, label, theme)
@@ -1272,29 +1296,33 @@ impl VortexApp {
             }
         };
 
+        let compact_brand = is_silicone && ui.available_width() < 420.0;
+        if compact_brand {
+            ui.spacing_mut().item_spacing.x = 4.0;
+        }
         ui.label(
-            RichText::new("VORTEX DL")
+            RichText::new(if compact_brand { "VORTEX" } else { "VORTEX DL" })
                 .strong()
                 .size(16.5)
                 .color(if is_silicone {
-                    crate::silicone::SiliconePalette::from_theme(theme).accent
+                    crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style).accent_ink
                 } else {
-                    to_c32(theme.accent)
+                    crate::silicone::ensure_readable_on(to_c32(theme.accent), to_c32(theme.bg_card), 4.5)
                 }),
         );
         ui.add_space(if is_silicone { 6.0 } else { 8.0 });
 
         if is_silicone {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
             if crate::silicone::silicone_pill_button(
                 ui,
                 &pal,
-                "+ URL",
+                tr(lang, "+ URL"),
                 None,
                 true,
                 None,
             )
-            .on_hover_text("Adicionar novo download HTTP/HTTPS ou Magnet")
+            .on_hover_text(tr(lang, "Adicionar novo download HTTP/HTTPS ou Magnet"))
             .clicked()
             {
                 self.show_new_http_modal = true;
@@ -1303,12 +1331,12 @@ impl VortexApp {
             if crate::silicone::silicone_pill_button(
                 ui,
                 &pal,
-                "+ Torrent",
+                tr(lang, "+ Torrent"),
                 None,
                 false,
                 None,
             )
-            .on_hover_text("Adicionar Torrent ou Magnet")
+            .on_hover_text(tr(lang, "Adicionar Torrent ou Magnet"))
             .clicked()
             {
                 self.new_torrent_dir = self
@@ -1322,37 +1350,11 @@ impl VortexApp {
             if crate::silicone::silicone_icon_button(
                 ui,
                 &pal,
-                crate::silicone::SiliconeIcon::Link,
-                28.0,
-                self.active_tab == NavTab::LinkGrabber,
-                None,
-                "LinkGrabber (Multi-Parte)",
-            )
-            .clicked()
-            {
-                self.active_tab = NavTab::LinkGrabber;
-            }
-            if crate::silicone::silicone_icon_button(
-                ui,
-                &pal,
-                crate::silicone::SiliconeIcon::Media,
-                28.0,
-                self.active_tab == NavTab::Media,
-                None,
-                "Vídeos & Mídias",
-            )
-            .clicked()
-            {
-                self.active_tab = NavTab::Media;
-            }
-            if crate::silicone::silicone_icon_button(
-                ui,
-                &pal,
                 crate::silicone::SiliconeIcon::Compress,
                 28.0,
                 false,
                 None,
-                "Comprimir Vídeo",
+                tr(lang, "Comprimir Vídeo"),
             )
             .clicked()
             {
@@ -1366,7 +1368,7 @@ impl VortexApp {
                 28.0,
                 false,
                 None,
-                "Pausar todos os downloads",
+                tr(lang, "Pausar todos os downloads"),
             )
             .clicked()
             {
@@ -1379,7 +1381,7 @@ impl VortexApp {
                 28.0,
                 false,
                 None,
-                "Retomar todos os downloads",
+                tr(lang, "Retomar todos os downloads"),
             )
             .clicked()
             {
@@ -1388,35 +1390,31 @@ impl VortexApp {
             return;
         }
 
-        let new_dl_label = if is_glass { "+ Download" } else { "+ Novo Download" };
+        let new_dl_label = if is_glass {
+            tr(lang, "+ Download")
+        } else {
+            tr(lang, "+ Novo Download")
+        };
         if accent_button(ui, new_dl_label, theme)
-            .on_hover_text("Adicionar novo download HTTP/HTTPS ou Magnet")
+            .on_hover_text(tr(lang, "Adicionar novo download HTTP/HTTPS ou Magnet"))
             .clicked()
         {
             self.show_new_http_modal = true;
             self.focus_new_http_url = true;
         }
-        if nav_btn(ui, "LinkGrabber")
-            .on_hover_text("LinkGrabber (Multi-Parte)")
-            .clicked()
-        {
-            self.active_tab = NavTab::LinkGrabber;
-        }
-        if nav_btn(ui, "Mídia")
-            .on_hover_text("Vídeos & Mídias")
-            .clicked()
-        {
-            self.active_tab = NavTab::Media;
-        }
-        let compress_label = if is_glass { "Comprimir" } else { "Comprimir Vídeo" };
+        let compress_label = if is_glass {
+            tr(lang, "Comprimir")
+        } else {
+            tr(lang, "Comprimir Vídeo")
+        };
         if nav_btn(ui, compress_label)
-            .on_hover_text("Comprimir vídeo preservando máxima qualidade (por nível ou tamanho alvo)")
+            .on_hover_text(tr(lang, "Comprimir vídeo"))
             .clicked()
         {
             self.open_video_compress_modal(None, None);
         }
-        if nav_btn(ui, "+ Torrent")
-            .on_hover_text("Adicionar Torrent ou Magnet")
+        if nav_btn(ui, tr(lang, "+ Torrent"))
+            .on_hover_text(tr(lang, "Adicionar Torrent ou Magnet"))
             .clicked()
         {
             self.new_torrent_dir = self
@@ -1432,14 +1430,14 @@ impl VortexApp {
         } else {
             ui.separator();
         }
-        if nav_btn(ui, "Pausar")
-            .on_hover_text("Pausar todos os downloads")
+        if nav_btn(ui, tr(lang, "Pausar"))
+            .on_hover_text(tr(lang, "Pausar todos os downloads"))
             .clicked()
         {
             self.manager.pause_all();
         }
-        if nav_btn(ui, "Retomar")
-            .on_hover_text("Retomar todos os downloads")
+        if nav_btn(ui, tr(lang, "Retomar"))
+            .on_hover_text(tr(lang, "Retomar todos os downloads"))
             .clicked()
         {
             self.manager.resume_all();
@@ -1447,16 +1445,17 @@ impl VortexApp {
     }
 
     fn render_top_bar_dropdowns(&mut self, ui: &mut egui::Ui, theme: &ThemeConfig) {
+        let lang = self.lang();
         let cur_style = self.manager.settings.read().ui_style;
-        let is_silicone = cur_style == UiStyle::SoftSilicone;
+        let is_silicone = cur_style.is_silicone();
         let mut limit_kbps = self.manager.settings.read().speed_limit_kbps;
         let limit_label = if limit_kbps == 0 {
-            "Limite: Ilimitado".to_string()
+            tr(lang, "Limite: Ilimitado").to_string()
         } else {
-            format!("Limite: {} KB/s", limit_kbps)
+            format!("{}: {} KB/s", tr(lang, "Limite"), limit_kbps)
         };
         let limits = [
-            ("Ilimitado", 0u64),
+            (tr(lang, "Ilimitado"), 0u64),
             ("512 KB/s", 512),
             ("2 MB/s", 2048),
             ("5 MB/s", 5120),
@@ -1464,7 +1463,7 @@ impl VortexApp {
             ("25 MB/s", 25600),
         ];
         if is_silicone {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, cur_style);
             crate::silicone::silicone_dropdown(ui, "quick_limit", theme, &limit_label, 146.0, |ui| {
                 for (lbl, val) in limits {
                     if crate::silicone::silicone_dropdown_item(ui, &pal, lbl, limit_kbps == val)
@@ -1492,12 +1491,12 @@ impl VortexApp {
 
         let current_theme_name = theme.name.clone();
         if is_silicone {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, cur_style);
             crate::silicone::silicone_dropdown(
                 ui,
                 "quick_theme",
                 theme,
-                &format!("Tema: {current_theme_name}"),
+                &format!("{}: {current_theme_name}", tr(lang, "Tema")),
                 176.0,
                 |ui| {
                     for preset in ThemeConfig::presets() {
@@ -1530,7 +1529,7 @@ impl VortexApp {
             );
         } else {
             egui::ComboBox::from_id_salt("quick_theme")
-                .selected_text(format!("Tema: {current_theme_name}"))
+                .selected_text(format!("{}: {current_theme_name}", tr(lang, "Tema")))
                 .width(176.0)
                 .height(340.0)
                 .show_ui(ui, |ui| {
@@ -1557,12 +1556,12 @@ impl VortexApp {
 
         let mut style_switch_to: Option<UiStyle> = None;
         if is_silicone {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, cur_style);
             crate::silicone::silicone_dropdown(
                 ui,
                 "quick_ui_style",
                 theme,
-                &format!("Estilo: {}", crate::glass::ui_style_label(cur_style)),
+                &format!("{}: {}", tr(lang, "Estilo"), crate::glass::ui_style_label(cur_style)),
                 160.0,
                 |ui| {
                     for st in UiStyle::ALL {
@@ -1582,7 +1581,7 @@ impl VortexApp {
             );
         } else {
             egui::ComboBox::from_id_salt("quick_ui_style")
-                .selected_text(format!("Estilo: {}", crate::glass::ui_style_label(cur_style)))
+                .selected_text(format!("{}: {}", tr(lang, "Estilo"), crate::glass::ui_style_label(cur_style)))
                 .width(152.0)
                 .height(220.0)
                 .show_ui(ui, |ui| {
@@ -1600,6 +1599,61 @@ impl VortexApp {
         if let Some(st) = style_switch_to {
             self.switch_ui_style(ui.ctx(), st);
         }
+
+        let cur_lang_pref = self.manager.settings.read().language;
+        let resolved = resolve_language(cur_lang_pref);
+        let sys_lang = detect_system_language();
+        let lang_btn_text = format!(
+            "{}: {}",
+            tr(resolved, "Idioma"),
+            language_short_code(cur_lang_pref, resolved)
+        );
+        let mut lang_switch_to: Option<AppLanguage> = None;
+        if is_silicone {
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, cur_style);
+            crate::silicone::silicone_dropdown(
+                ui,
+                "quick_language",
+                theme,
+                &lang_btn_text,
+                126.0,
+                |ui| {
+                    for l in AppLanguage::ALL {
+                        let lbl = language_option_label(l, sys_lang);
+                        if crate::silicone::silicone_dropdown_item(
+                            ui,
+                            &pal,
+                            &lbl,
+                            l == cur_lang_pref,
+                        )
+                        .clicked()
+                            && l != cur_lang_pref
+                        {
+                            lang_switch_to = Some(l);
+                        }
+                    }
+                },
+            );
+        } else {
+            egui::ComboBox::from_id_salt("quick_language")
+                .selected_text(lang_btn_text)
+                .width(126.0)
+                .height(220.0)
+                .show_ui(ui, |ui| {
+                    for l in AppLanguage::ALL {
+                        let lbl = language_option_label(l, sys_lang);
+                        if ui.selectable_label(l == cur_lang_pref, lbl).clicked()
+                            && l != cur_lang_pref
+                        {
+                            lang_switch_to = Some(l);
+                        }
+                    }
+                });
+        }
+        if let Some(l) = lang_switch_to {
+            self.manager.settings.write().language = l;
+            self.persist_settings_or_notify();
+        }
     }
 
     fn render_top_bar_right(
@@ -1610,6 +1664,7 @@ impl VortexApp {
         ui_style: UiStyle,
         rtl: bool,
     ) {
+        let lang = self.lang();
         let mut do_restart = false;
         let needs_restart = ui_style != self.boot_ui_style;
         let frameless = self.boot_ui_style.is_frameless();
@@ -1705,7 +1760,7 @@ impl VortexApp {
 
         let draw_restart_btn = |ui: &mut egui::Ui, out_restart: &mut bool| {
             if needs_restart
-                && accent_button(ui, "Reiniciar", theme)
+                && accent_button(ui, tr(lang, "Reiniciar"), theme)
                     .on_hover_text("Reinicia o VortexDL para aplicar o modo de moldura da janela")
                     .clicked()
             {
@@ -1742,8 +1797,9 @@ impl VortexApp {
         ui_style: UiStyle,
         top_bar_h: f32,
     ) {
+        let lang = self.lang();
         let is_glass = ui_style == UiStyle::LiquidGlass;
-        let is_silicone = ui_style == UiStyle::SoftSilicone;
+        let is_silicone = ui_style.is_silicone();
         let is_modern = ui_style.is_modern();
         let total = snap.downloads.len();
         let active = snap.active_count;
@@ -1767,28 +1823,34 @@ impl VortexApp {
 
         let ctx = ui.ctx().clone();
         let viewport_rect = ctx.content_rect();
-        let max_sidebar_w = if viewport_rect.width() > 0.0 && viewport_rect.width() < 860.0 {
+        let max_sidebar_w = if viewport_rect.width() > 0.0 && viewport_rect.width() < 760.0 {
+            (viewport_rect.width() * 0.30).clamp(140.0, 220.0)
+        } else if viewport_rect.width() > 0.0 && viewport_rect.width() < 860.0 {
             (viewport_rect.width() * 0.28).clamp(170.0, 220.0)
         } else {
             320.0
         };
+        let min_sidebar_w = 170.0_f32.min(max_sidebar_w);
+        let auto_collapse = is_silicone && viewport_rect.width() > 0.0 && viewport_rect.width() < 740.0;
+        let silicone_collapsed = is_silicone && (self.sidebar_collapsed || auto_collapse);
         let sidebar_w = if is_silicone {
-            if self.sidebar_collapsed {
+            if silicone_collapsed {
                 56.0
             } else {
                 176.0
             }
         } else {
-            theme.sidebar_width.clamp(170.0, max_sidebar_w)
+            theme.sidebar_width.clamp(min_sidebar_w, max_sidebar_w)
         };
         let est_sidebar_h = (viewport_rect.height() - top_bar_h).max(0.0);
+        let flat_sidebar = est_sidebar_h > 0.0 && est_sidebar_h < 500.0;
         let compact_sidebar = theme.compact_mode || (est_sidebar_h > 0.0 && est_sidebar_h < 650.0);
         let frame_vmargin: i8 = if compact_sidebar { 8 } else { 12 };
 
         let sidebar_outer_frame = if is_modern {
             Frame::new()
                 .fill(if is_silicone {
-                    crate::silicone::SiliconePalette::from_theme(theme).bg
+                    crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style).bg
                 } else {
                     Color32::TRANSPARENT
                 })
@@ -1806,7 +1868,7 @@ impl VortexApp {
                 .inner_margin(Margin::symmetric(12, frame_vmargin))
         };
 
-        let sidebar_collapsed_margin: i8 = if is_silicone && self.sidebar_collapsed {
+        let sidebar_collapsed_margin: i8 = if silicone_collapsed {
             6
         } else {
             10
@@ -1816,16 +1878,20 @@ impl VortexApp {
             .exact_size(if is_modern { sidebar_w + 16.0 } else { sidebar_w })
             .frame(sidebar_outer_frame)
             .show(ui, |ui| {
+                crate::silicone::paint_theme_texture(ui.ctx(), ui.painter(), ui.max_rect(), theme);
                 let mut draw_sidebar_body = |ui: &mut Ui| {
                     if is_silicone {
-                        let pal = crate::silicone::SiliconePalette::from_theme(theme);
-                        let collapsed = self.sidebar_collapsed;
+                        let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
+                        let collapsed = silicone_collapsed;
                         let panel_avail_h = ui.available_height();
                         ScrollArea::vertical()
                             .id_salt("sidebar_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 4.0;
+                                Frame::new()
+                                    .inner_margin(Margin::symmetric(6, 8))
+                                    .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = if flat_sidebar { 2.0 } else { 4.0 };
                                 let content_top = ui.cursor().min.y;
                                 if collapsed {
                                     ui.horizontal(|ui| {
@@ -1837,7 +1903,7 @@ impl VortexApp {
                                             26.0,
                                             false,
                                             None,
-                                            "Expandir barra lateral",
+                                            tr(lang, "Expandir barra lateral"),
                                         )
                                         .clicked()
                                         {
@@ -1847,7 +1913,7 @@ impl VortexApp {
                                 } else {
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new("BIBLIOTECA")
+                                            RichText::new(tr(lang, "BIBLIOTECA"))
                                                 .small()
                                                 .strong()
                                                 .color(pal.text_muted),
@@ -1860,7 +1926,7 @@ impl VortexApp {
                                                 22.0,
                                                 false,
                                                 None,
-                                                "Recolher barra lateral",
+                                                tr(lang, "Recolher barra lateral"),
                                             )
                                             .clicked()
                                             {
@@ -1872,13 +1938,13 @@ impl VortexApp {
                                 ui.add_space(2.0);
 
                                 let lib_items = [
-                                    (NavTab::All, "Todos", "Todos os Downloads", crate::silicone::SiliconeIcon::All, Some(total)),
-                                    (NavTab::Active, "Ativos", "Ativos", crate::silicone::SiliconeIcon::Active, Some(active)),
-                                    (NavTab::Completed, "Concluídos", "Concluídos", crate::silicone::SiliconeIcon::Completed, Some(completed)),
-                                    (NavTab::Packages, "Multi-Parte", "Pacotes Multi-Parte", crate::silicone::SiliconeIcon::MultiPart, Some(pkg_count)),
-                                    (NavTab::Media, "Mídia", "Vídeos & Mídias", crate::silicone::SiliconeIcon::Media, Some(media_count)),
-                                    (NavTab::Torrents, "Torrents", "Torrents", crate::silicone::SiliconeIcon::Torrent, Some(torrent_count)),
-                                    (NavTab::LinkGrabber, "Grabber", "LinkGrabber", crate::silicone::SiliconeIcon::Grabber, Some(grabbed_count)),
+                                    (NavTab::All, tr(lang, "Todos"), tr(lang, "Todos os Downloads"), crate::silicone::SiliconeIcon::All, Some(total)),
+                                    (NavTab::Active, tr(lang, "Ativos"), tr(lang, "Ativos"), crate::silicone::SiliconeIcon::Active, Some(active)),
+                                    (NavTab::Completed, tr(lang, "Concluídos"), tr(lang, "Concluídos"), crate::silicone::SiliconeIcon::Completed, Some(completed)),
+                                    (NavTab::Packages, tr(lang, "Multi-Parte"), tr(lang, "Pacotes Multi-Parte"), crate::silicone::SiliconeIcon::MultiPart, Some(pkg_count)),
+                                    (NavTab::Media, tr(lang, "Mídia"), tr(lang, "Vídeos & Mídias"), crate::silicone::SiliconeIcon::Media, Some(media_count)),
+                                    (NavTab::Torrents, tr(lang, "Torrents"), tr(lang, "Torrents"), crate::silicone::SiliconeIcon::Torrent, Some(torrent_count)),
+                                    (NavTab::LinkGrabber, tr(lang, "Grabber"), "LinkGrabber", crate::silicone::SiliconeIcon::Grabber, Some(grabbed_count)),
                                 ];
                                 for (tab, label, tip, icon, cnt) in lib_items {
                                     silicone_nav_item(ui, &mut self.active_tab, tab, label, tip, icon, cnt, collapsed, &pal);
@@ -1887,7 +1953,7 @@ impl VortexApp {
                                 ui.add_space(6.0);
                                 if !collapsed {
                                     ui.label(
-                                        RichText::new("SISTEMA")
+                                        RichText::new(tr(lang, "SISTEMA"))
                                             .small()
                                             .strong()
                                             .color(pal.text_muted),
@@ -1895,19 +1961,52 @@ impl VortexApp {
                                     ui.add_space(2.0);
                                 }
                                 let sys_items = [
-                                    (NavTab::Extractors, "Extratores", "Extratores & Plugins", crate::silicone::SiliconeIcon::Plugins),
-                                    (NavTab::Extension, "Extensão", "Extensão Navegador", crate::silicone::SiliconeIcon::Browser),
-                                    (NavTab::Themes, "Temas", "Personalizar Tema", crate::silicone::SiliconeIcon::Theme),
-                                    (NavTab::Settings, "Ajustes", "Configurações", crate::silicone::SiliconeIcon::Settings),
+                                    (NavTab::Extractors, tr(lang, "Extratores"), tr(lang, "Extratores & Plugins"), crate::silicone::SiliconeIcon::Plugins),
+                                    (NavTab::Extension, tr(lang, "Extensão"), tr(lang, "Extensão Navegador"), crate::silicone::SiliconeIcon::Browser),
+                                    (NavTab::Themes, tr(lang, "Temas"), tr(lang, "Personalizar Tema"), crate::silicone::SiliconeIcon::Theme),
+                                    (NavTab::Settings, tr(lang, "Ajustes"), tr(lang, "Configurações"), crate::silicone::SiliconeIcon::Settings),
                                 ];
                                 for (tab, label, tip, icon) in sys_items {
                                     silicone_nav_item(ui, &mut self.active_tab, tab, label, tip, icon, None, collapsed, &pal);
                                 }
 
                                 let nav_used_h = (ui.cursor().min.y - content_top).max(0.0);
-                                let pill_h = 34.0;
-                                let spacer = (panel_avail_h - nav_used_h - pill_h - 6.0).max(8.0);
+                                let footer_h = 34.0 * 2.0 + 8.0;
+                                let spacer = (panel_avail_h - nav_used_h - footer_h - 22.0)
+                                    .max(if flat_sidebar { 6.0 } else { 8.0 });
                                 ui.add_space(spacer);
+
+                                if collapsed {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(((ui.available_width() - 34.0) * 0.5).max(0.0));
+                                        if crate::silicone::silicone_icon_button(
+                                            ui,
+                                            &pal,
+                                            crate::silicone::SiliconeIcon::Bug,
+                                            34.0,
+                                            false,
+                                            None,
+                                            tr(lang, "Enviar Diagnóstico (GitHub Issue anônimo)"),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.send_diagnostic_to_github(ui.ctx());
+                                        }
+                                    });
+                                } else if crate::silicone::silicone_pill_button(
+                                    ui,
+                                    &pal,
+                                    tr(lang, "Diagnóstico"),
+                                    Some(crate::silicone::SiliconeIcon::Bug),
+                                    false,
+                                    None,
+                                )
+                                .on_hover_text(tr(lang, "Enviar relatório técnico 100% anônimo via GitHub Issue"))
+                                .clicked()
+                                {
+                                    self.send_diagnostic_to_github(ui.ctx());
+                                }
+                                ui.add_space(6.0);
 
                                 let upd_snapshot = self.update_status.lock().clone();
                                 let ver = current_app_version();
@@ -1954,7 +2053,7 @@ impl VortexApp {
                                                     34.0,
                                                     false,
                                                     None,
-                                                    &format!("VortexDL v{ver} — Verificar atualização"),
+                                                    &format!("VortexDL v{ver} — {}", tr(lang, "Verificar atualização")),
                                                 )
                                                 .clicked()
                                                 {
@@ -1969,13 +2068,14 @@ impl VortexApp {
                                             false,
                                             None,
                                         )
-                                        .on_hover_text("Verificar atualização")
+                                        .on_hover_text(tr(lang, "Verificar atualização"))
                                         .clicked()
                                         {
                                             self.trigger_update_check(true);
                                         }
                                     }
                                 }
+                                    });
                             });
                         return;
                     }
@@ -1985,24 +2085,26 @@ impl VortexApp {
                         .id_salt("sidebar_scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            if compact_sidebar {
+                            if flat_sidebar {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                            } else if compact_sidebar {
                                 ui.spacing_mut().item_spacing.y = 4.0;
                             }
                             let content_top = ui.cursor().min.y;
                             ui.label(
-                                RichText::new("BIBLIOTECA")
+                                RichText::new(tr(lang, "BIBLIOTECA"))
                                     .small()
                                     .strong()
                                     .color(to_c32(theme.text_muted)),
                             );
                             ui.add_space(if compact_sidebar { 2.0 } else { 4.0 });
 
-                            nav_item(ui, &mut self.active_tab, NavTab::All, "Todos os Downloads", Some(total), theme, compact_sidebar);
-                            nav_item(ui, &mut self.active_tab, NavTab::Active, "Ativos", Some(active), theme, compact_sidebar);
-                            nav_item(ui, &mut self.active_tab, NavTab::Completed, "Concluídos", Some(completed), theme, compact_sidebar);
-                            nav_item(ui, &mut self.active_tab, NavTab::Packages, "Pacotes Multi-Parte", Some(pkg_count), theme, compact_sidebar);
-                            nav_item(ui, &mut self.active_tab, NavTab::Media, "Vídeos & Mídias", Some(media_count), theme, compact_sidebar);
-                            nav_item(ui, &mut self.active_tab, NavTab::Torrents, "Torrents", Some(torrent_count), theme, compact_sidebar);
+                            nav_item(ui, &mut self.active_tab, NavTab::All, tr(lang, "Todos os Downloads"), Some(total), theme, compact_sidebar);
+                            nav_item(ui, &mut self.active_tab, NavTab::Active, tr(lang, "Ativos"), Some(active), theme, compact_sidebar);
+                            nav_item(ui, &mut self.active_tab, NavTab::Completed, tr(lang, "Concluídos"), Some(completed), theme, compact_sidebar);
+                            nav_item(ui, &mut self.active_tab, NavTab::Packages, tr(lang, "Pacotes Multi-Parte"), Some(pkg_count), theme, compact_sidebar);
+                            nav_item(ui, &mut self.active_tab, NavTab::Media, tr(lang, "Vídeos & Mídias"), Some(media_count), theme, compact_sidebar);
+                            nav_item(ui, &mut self.active_tab, NavTab::Torrents, tr(lang, "Torrents"), Some(torrent_count), theme, compact_sidebar);
                             nav_item(ui, &mut self.active_tab, NavTab::LinkGrabber, "LinkGrabber", Some(grabbed_count), theme, compact_sidebar);
 
                             ui.add_space(if compact_sidebar { 6.0 } else { 12.0 });
@@ -2011,20 +2113,26 @@ impl VortexApp {
                             }
                             ui.add_space(if compact_sidebar { 4.0 } else { 8.0 });
                             ui.label(
-                                RichText::new("SISTEMA & PLUGINS")
+                                RichText::new(tr(lang, "SISTEMA"))
                                     .small()
                                     .strong()
                                     .color(to_c32(theme.text_muted)),
                             );
                             ui.add_space(if compact_sidebar { 2.0 } else { 4.0 });
 
-                            nav_item(ui, &mut self.active_tab, NavTab::Extractors, "Extratores & Plugins", None, theme, compact_sidebar);
-                            nav_item(ui, &mut self.active_tab, NavTab::Extension, "Extensão Navegador", None, theme, compact_sidebar);
-                            nav_item(ui, &mut self.active_tab, NavTab::Themes, "Personalizar Tema", None, theme, compact_sidebar);
-                            nav_item(ui, &mut self.active_tab, NavTab::Settings, "Configurações", None, theme, compact_sidebar);
+                            nav_item(ui, &mut self.active_tab, NavTab::Extractors, tr(lang, "Extratores & Plugins"), None, theme, compact_sidebar);
+                            nav_item(ui, &mut self.active_tab, NavTab::Extension, tr(lang, "Extensão Navegador"), None, theme, compact_sidebar);
+                            nav_item(ui, &mut self.active_tab, NavTab::Themes, tr(lang, "Personalizar Tema"), None, theme, compact_sidebar);
+                            nav_item(ui, &mut self.active_tab, NavTab::Settings, tr(lang, "Configurações"), None, theme, compact_sidebar);
 
                             let nav_used_h = (ui.cursor().min.y - content_top).max(0.0);
-                            let min_gap = if compact_sidebar { 8.0 } else { 10.0 };
+                            let min_gap = if flat_sidebar {
+                                6.0
+                            } else if compact_sidebar {
+                                8.0
+                            } else {
+                                10.0
+                            };
                             let spacer = (panel_avail_h - nav_used_h - self.last_api_card_height - 2.0)
                                 .max(min_gap);
                             ui.add_space(spacer);
@@ -2082,7 +2190,7 @@ impl VortexApp {
                                     AppUpdateStatus::Checking => {
                                         ui.add_enabled(
                                             false,
-                                            egui::Button::new(RichText::new("Verificando...").small()),
+                                            egui::Button::new(RichText::new(tr(lang, "Verificando...")).small()),
                                         );
                                     }
                                     AppUpdateStatus::Available(info) => {
@@ -2098,7 +2206,7 @@ impl VortexApp {
                                     }
                                     AppUpdateStatus::Downloading { .. } | AppUpdateStatus::ReadyToRestart => {
                                         if ui
-                                            .button(RichText::new("Atualizando...").small())
+                                            .button(RichText::new(tr(lang, "Atualizando...")).small())
                                             .clicked()
                                         {
                                             self.show_update_modal = true;
@@ -2106,7 +2214,7 @@ impl VortexApp {
                                     }
                                     _ => {
                                         if ui
-                                            .button(RichText::new("Verificar Atualização").small())
+                                            .button(RichText::new(tr(lang, "Verificar Atualização")).small())
                                             .clicked()
                                         {
                                             self.trigger_update_check(true);
@@ -2311,8 +2419,9 @@ impl VortexApp {
     }
 
     fn render_downloads_view(&mut self, ui: &mut Ui, snap: &ManagerSnapshot, theme: &ThemeConfig) {
+        let lang = self.lang();
         let ui_style = crate::glass::active_ui_style(ui.ctx());
-        let is_silicone = ui_style == UiStyle::SoftSilicone;
+        let is_silicone = ui_style.is_silicone();
         if theme.show_speed_graph && !is_silicone {
             render_speed_sparkline(ui, snap, theme);
             ui.add_space(10.0);
@@ -2320,71 +2429,99 @@ impl VortexApp {
 
         // Filter bar
         if is_silicone {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
-            centered_wrap_row(ui, 10.0, 8.0, |ui| {
-                crate::silicone::silicone_mini_traffic_pill(
-                    ui,
-                    &pal,
-                    snap.total_download_bps,
-                    snap.total_upload_bps,
-                    &snap.speed_history,
-                );
-
-                crate::silicone::silicone_text_input(
-                    ui,
-                    "dl_search_silicone",
-                    &pal,
-                    &mut self.search_query,
-                    "Buscar...",
-                    196.0,
-                    false,
-                    true,
-                );
-
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
+            let avail_w = ui.available_width();
+            let draw_category_tray = |ui: &mut Ui, category_filter: &mut Option<FileCategory>| {
                 // Debossed category chip tray (zero 1px stroke)
-                let tray_frame = Frame::new()
-                    .fill(pal.recessed)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(5, 3));
+                let tray_frame = crate::silicone::silicone_tabs_tray_frame(&pal);
                 tray_frame.show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if crate::silicone::silicone_segmented_tab(
-                        ui,
-                        &pal,
-                        "Todas",
-                        self.category_filter.is_none(),
-                    )
-                    .clicked()
-                    {
-                        self.category_filter = None;
-                    }
-                    for cat in [
-                        FileCategory::Video,
-                        FileCategory::Audio,
-                        FileCategory::Archive,
-                        FileCategory::Program,
-                        FileCategory::Document,
-                        FileCategory::Torrent,
-                    ] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         if crate::silicone::silicone_segmented_tab(
                             ui,
                             &pal,
-                            cat.label(),
-                            self.category_filter == Some(cat),
+                            tr(lang, "Todas"),
+                            category_filter.is_none(),
                         )
                         .clicked()
                         {
-                            self.category_filter = Some(cat);
+                            *category_filter = None;
                         }
-                    }
+                        for cat in [
+                            FileCategory::Video,
+                            FileCategory::Audio,
+                            FileCategory::Archive,
+                            FileCategory::Program,
+                            FileCategory::Document,
+                            FileCategory::Torrent,
+                        ] {
+                            if crate::silicone::silicone_segmented_tab(
+                                ui,
+                                &pal,
+                                tr_category(lang, cat),
+                                *category_filter == Some(cat),
+                            )
+                            .clicked()
+                            {
+                                *category_filter = Some(cat);
+                            }
+                        }
+                    });
                 });
-            });
+            };
+
+            if avail_w >= 880.0 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    crate::silicone::silicone_mini_traffic_pill(
+                        ui,
+                        &pal,
+                        snap.total_download_bps,
+                        snap.total_upload_bps,
+                        &snap.speed_history,
+                    );
+                    crate::silicone::silicone_text_input(
+                        ui,
+                        "dl_search_silicone",
+                        &pal,
+                        &mut self.search_query,
+                        tr(lang, "Buscar..."),
+                        196.0,
+                        false,
+                        true,
+                    );
+                    draw_category_tray(ui, &mut self.category_filter);
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    crate::silicone::silicone_mini_traffic_pill(
+                        ui,
+                        &pal,
+                        snap.total_download_bps,
+                        snap.total_upload_bps,
+                        &snap.speed_history,
+                    );
+                    let search_w = (avail_w - 210.0).clamp(130.0, 260.0);
+                    crate::silicone::silicone_text_input(
+                        ui,
+                        "dl_search_silicone",
+                        &pal,
+                        &mut self.search_query,
+                        tr(lang, "Buscar..."),
+                        search_w,
+                        false,
+                        true,
+                    );
+                });
+                ui.add_space(6.0);
+                draw_category_tray(ui, &mut self.category_filter);
+            }
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text("Filtrar por nome ou URL...")
+                        .hint_text(tr(lang, "Filtrar por nome ou URL..."))
                         .desired_width(260.0),
                 );
                 if ui_style == UiStyle::LiquidGlass {
@@ -2395,7 +2532,7 @@ impl VortexApp {
                             if crate::glass::glass_segmented_tab(
                                 ui,
                                 self.category_filter.is_none(),
-                                "Todas",
+                                tr(lang, "Todas"),
                                 theme,
                             )
                             .clicked()
@@ -2413,7 +2550,7 @@ impl VortexApp {
                                 if crate::glass::glass_segmented_tab(
                                     ui,
                                     self.category_filter == Some(cat),
-                                    cat.label(),
+                                    tr_category(lang, cat),
                                     theme,
                                 )
                                 .clicked()
@@ -2425,7 +2562,7 @@ impl VortexApp {
                     );
                 } else {
                     if ui
-                        .selectable_label(self.category_filter.is_none(), "Todas")
+                        .selectable_label(self.category_filter.is_none(), tr(lang, "Todas"))
                         .clicked()
                     {
                         self.category_filter = None;
@@ -2439,7 +2576,7 @@ impl VortexApp {
                         FileCategory::Torrent,
                     ] {
                         if ui
-                            .selectable_label(self.category_filter == Some(cat), cat.label())
+                            .selectable_label(self.category_filter == Some(cat), tr_category(lang, cat))
                             .clicked()
                         {
                             self.category_filter = Some(cat);
@@ -2475,12 +2612,11 @@ impl VortexApp {
         if items.is_empty() {
             render_empty_state(
                 ui,
-                if ui_style.is_modern() {
-                    "Nenhum download"
-                } else {
-                    "Nenhum download nesta visualização"
-                },
-                "Clique em '+ Novo Download', arraste um .torrent para a janela ou use o LinkGrabber para pacotes em várias partes.",
+                tr(lang, "Nenhum download"),
+                tr(
+                    lang,
+                    "Clique em '+ Novo Download', arraste um .torrent para a janela ou use o LinkGrabber para pacotes em várias partes.",
+                ),
                 theme,
             );
             return;
@@ -2509,7 +2645,7 @@ impl VortexApp {
         };
         pkg_bulk_frame.show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let master_changed = if ui_style == UiStyle::SoftSilicone {
+                    let master_changed = if ui_style.is_silicone() {
                         styled_toggle(ui, &mut all_visible_selected, "", theme)
                             .on_hover_text("Selecionar ou desmarcar todos os downloads visíveis")
                             .changed()
@@ -2570,8 +2706,7 @@ impl VortexApp {
                             .collect();
 
                         if !pausable_ids.is_empty()
-                            && ui
-                                .button(format!("Pausar ({})", pausable_ids.len()))
+                            && styled_button(ui, format!("{} ({})", tr(lang, "Pausar"), pausable_ids.len()), theme)
                                 .on_hover_text("Pausar todos os downloads selecionados ativos/na fila")
                                 .clicked()
                         {
@@ -2582,7 +2717,7 @@ impl VortexApp {
                         if !resumable_ids.is_empty()
                             && accent_button(
                                 ui,
-                                format!("Retomar ({})", resumable_ids.len()),
+                                format!("{} ({})", tr(lang, "Retomar"), resumable_ids.len()),
                                 theme,
                             )
                             .on_hover_text("Retomar todos os downloads selecionados pausados/com falha")
@@ -2592,7 +2727,7 @@ impl VortexApp {
                                 self.manager.resume_download(id);
                             }
                         }
-                        if styled_button(ui, format!("Remover ({selected_count})"), theme)
+                        if styled_button(ui, format!("{} ({selected_count})", tr(lang, "Remover")), theme)
                             .on_hover_text("Remover selecionados da lista (mantém os arquivos no disco)")
                             .clicked()
                         {
@@ -2606,7 +2741,7 @@ impl VortexApp {
                         }
                         if danger_outline_button(
                             ui,
-                            format!("Excluir ({selected_count})"),
+                            format!("{} ({selected_count})", tr(lang, "Excluir")),
                             theme,
                         )
                         .on_hover_text("Remover selecionados da lista e excluir arquivos do disco")
@@ -2622,7 +2757,7 @@ impl VortexApp {
                                 Some(DeleteConfirmTarget::Downloads(entries))
                             };
                         }
-                        if styled_button(ui, "Limpar", theme)
+                        if styled_button(ui, tr(lang, "Limpar"), theme)
                             .on_hover_text("Desmarcar seleção")
                             .clicked()
                         {
@@ -2653,6 +2788,7 @@ impl VortexApp {
     }
 
     fn render_download_card(&mut self, ui: &mut Ui, item: &DownloadItem, theme: &ThemeConfig) {
+        let lang = self.lang();
         let is_selected = self.selected_id == Some(item.id);
         let mut is_checked = self.selected_downloads.contains(&item.id);
         let accent = to_c32(theme.accent);
@@ -2697,7 +2833,7 @@ impl VortexApp {
         };
 
         let ui_style = crate::glass::active_ui_style(ui.ctx());
-        let is_silicone = ui_style == UiStyle::SoftSilicone;
+        let is_silicone = ui_style.is_silicone();
         let card_margin_y = if is_silicone { 12 } else { margin_y };
         let card_margin_x = if is_silicone { 16 } else { 14 };
         let mut dl_frame =
@@ -2712,7 +2848,7 @@ impl VortexApp {
         }
         dl_frame.show(ui, |ui| {
                 if is_silicone {
-                    let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                    let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
                     let frac = item.progress_fraction();
                     let bar_color = if matches!(item.status, DownloadStatus::Failed(_)) {
                         pal.danger
@@ -2733,61 +2869,88 @@ impl VortexApp {
                     };
                     let mut toggle_select = false;
                     let mut check_changed = false;
-                    egui::Sides::new().shrink_left().truncate().show(
-                        ui,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if styled_toggle(ui, &mut is_checked, "", theme)
-                                .on_hover_text("Selecionar para ações em lote")
-                                .changed()
-                            {
-                                check_changed = true;
-                            }
-                            let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                            let badge_bg = if item.status.is_finished() {
-                                pal.recessed
+                    let card_w = ui.available_width();
+                    let mut draw_left = |ui: &mut Ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if styled_toggle(ui, &mut is_checked, "", theme)
+                            .on_hover_text(tr(lang, "Selecionar para ações em lote"))
+                            .changed()
+                        {
+                            check_changed = true;
+                        }
+                        let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                        let badge_bg = if item.status.is_finished() {
+                            pal.recessed
+                        } else {
+                            crate::silicone::mix(pal.recessed, status_color, 0.28)
+                        };
+                        crate::silicone::paint_silicone_piece(
+                            ui.painter(),
+                            badge_rect,
+                            CornerRadius::same(9),
+                            badge_bg,
+                            &pal,
+                            false,
+                            false,
+                            false,
+                        );
+                        let icon_ink = pal.contrast_ink(badge_bg);
+                        crate::silicone::paint_icon(
+                            ui.painter(),
+                            Pos2::new(badge_rect.center().x, badge_rect.center().y - 1.0),
+                            13.5,
+                            cat_icon,
+                            icon_ink,
+                        );
+                        if let (Some(idx), Some(total)) = (item.part_index, item.part_total) {
+                            pill(ui, &format!("{idx}/{total}"), pal.warning, theme);
+                        }
+                        if !item.status.is_finished() && item.priority != 0 {
+                            let prio_color = if item.priority > 0 {
+                                pal.success
                             } else {
-                                crate::silicone::mix(pal.recessed, status_color, 0.28)
+                                pal.text_muted
                             };
-                            crate::silicone::paint_silicone_piece(
-                                ui.painter(),
-                                badge_rect,
-                                CornerRadius::same(9),
-                                badge_bg,
-                                &pal,
-                                false,
-                                false,
-                                false,
+                            pill(
+                                ui,
+                                tr_priority(lang, item.priority),
+                                prio_color,
+                                theme,
                             );
-                            let icon_ink = pal.contrast_ink(badge_bg);
-                            crate::silicone::paint_icon(
-                                ui.painter(),
-                                Pos2::new(badge_rect.center().x, badge_rect.center().y - 1.0),
-                                13.5,
-                                cat_icon,
-                                icon_ink,
-                            );
-                            if let (Some(idx), Some(total)) = (item.part_index, item.part_total) {
-                                pill(ui, &format!("{idx}/{total}"), pal.warning, theme);
-                            }
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(&item.filename)
-                                            .strong()
-                                            .color(pal.text_primary),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
+                        }
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&item.filename)
+                                        .strong()
+                                        .color(pal.text_primary),
                                 )
-                                .on_hover_text(&item.filename)
-                                .clicked()
-                            {
-                                toggle_select = true;
-                            }
-                        },
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                                .truncate()
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text(&item.filename)
+                            .clicked()
+                        {
+                            toggle_select = true;
+                        }
+                    };
+
+                    #[derive(Clone, Copy)]
+                    enum CardBtn {
+                        Trash,
+                        Remove,
+                        Folder,
+                        Compress,
+                        Extract,
+                        Key,
+                        Open,
+                        PlayPause,
+                        PrioUp,
+                        PrioDown,
+                    }
+
+                    let mut draw_card_btn = |ui: &mut Ui, btn: CardBtn| match btn {
+                        CardBtn::Trash => {
                             if crate::silicone::silicone_icon_button(
                                 ui,
                                 &pal,
@@ -2795,13 +2958,15 @@ impl VortexApp {
                                 28.0,
                                 false,
                                 Some(pal.danger),
-                                "Excluir da lista e do disco",
+                                tr(lang, "Excluir da lista e do disco"),
                             )
                             .clicked()
                             {
                                 self.delete_confirm_target =
                                     Some(DeleteConfirmTarget::Download(make_delete_download_entry(item)));
                             }
+                        }
+                        CardBtn::Remove => {
                             if crate::silicone::silicone_icon_button(
                                 ui,
                                 &pal,
@@ -2809,7 +2974,7 @@ impl VortexApp {
                                 28.0,
                                 false,
                                 None,
-                                "Remover da lista (mantém arquivo)",
+                                tr(lang, "Remover da lista (mantém arquivo)"),
                             )
                             .clicked()
                             {
@@ -2819,6 +2984,8 @@ impl VortexApp {
                                     self.selected_id = None;
                                 }
                             }
+                        }
+                        CardBtn::Folder => {
                             if crate::silicone::silicone_icon_button(
                                 ui,
                                 &pal,
@@ -2826,12 +2993,14 @@ impl VortexApp {
                                 28.0,
                                 false,
                                 None,
-                                "Abrir pasta",
+                                tr(lang, "Abrir pasta"),
                             )
                             .clicked()
                             {
                                 let _ = open::that(&item.save_dir);
                             }
+                        }
+                        CardBtn::Compress => {
                             if is_compressible_video
                                 && crate::silicone::silicone_icon_button(
                                     ui,
@@ -2840,7 +3009,7 @@ impl VortexApp {
                                     28.0,
                                     false,
                                     None,
-                                    "Comprimir vídeo",
+                                    tr(lang, "Comprimir vídeo"),
                                 )
                                 .clicked()
                             {
@@ -2849,45 +3018,74 @@ impl VortexApp {
                                     Some(item.id),
                                 );
                             }
+                        }
+                        CardBtn::Extract => {
                             if is_archive {
-                                if item.status.is_finished()
-                                    && item.file_path.exists()
+                                if !item.status.is_finished() {
+                                    let auto_tip = if eff_auto_extract {
+                                        tr(lang, "Extrair após finalizar: Ativado (clique para desativar)")
+                                    } else {
+                                        tr(lang, "Extrair após finalizar: Desativado (clique para ativar)")
+                                    };
+                                    if crate::silicone::silicone_icon_button(
+                                        ui,
+                                        &pal,
+                                        crate::silicone::SiliconeIcon::Extract,
+                                        28.0,
+                                        eff_auto_extract,
+                                        None,
+                                        auto_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.manager.set_extractor_override(
+                                            item.id,
+                                            eff_extractor.clone(),
+                                            !eff_auto_extract,
+                                        );
+                                    }
+                                } else if item.file_path.exists()
                                     && item.status != DownloadStatus::Extracting
                                     && crate::silicone::silicone_icon_button(
                                         ui,
                                         &pal,
-                                        crate::silicone::SiliconeIcon::FileArchive,
+                                        crate::silicone::SiliconeIcon::Extract,
                                         28.0,
                                         false,
                                         None,
-                                        "Extrair arquivo",
+                                        tr(lang, "Extrair arquivo"),
                                     )
                                     .clicked()
                                 {
                                     self.manager.trigger_manual_extract(item.id, None);
                                 }
-                                if crate::silicone::silicone_icon_button(
+                            }
+                        }
+                        CardBtn::Key => {
+                            if is_archive
+                                && crate::silicone::silicone_icon_button(
                                     ui,
                                     &pal,
-                                    crate::silicone::SiliconeIcon::Plugins,
+                                    crate::silicone::SiliconeIcon::Key,
                                     28.0,
                                     item.extract_password.is_some(),
                                     None,
-                                    "Definir ou alterar senha de extração",
+                                    tr(lang, "Definir ou alterar senha de extração"),
                                 )
                                 .clicked()
-                                {
-                                    self.pw_edit_input =
-                                        item.extract_password.clone().unwrap_or_default();
-                                    self.pw_edit_focus = true;
-                                    self.pw_edit_show_chars = false;
-                                    self.pw_edit_target = Some(PasswordEditTarget::Download {
-                                        id: item.id,
-                                        name: item.filename.clone(),
-                                        is_finished: item.status.is_finished(),
-                                    });
-                                }
+                            {
+                                self.pw_edit_input =
+                                    item.extract_password.clone().unwrap_or_default();
+                                self.pw_edit_focus = true;
+                                self.pw_edit_show_chars = false;
+                                self.pw_edit_target = Some(PasswordEditTarget::Download {
+                                    id: item.id,
+                                    name: item.filename.clone(),
+                                    is_finished: item.status.is_finished(),
+                                });
                             }
+                        }
+                        CardBtn::Open => {
                             if item.status.is_finished()
                                 && item.file_path.exists()
                                 && crate::silicone::silicone_icon_button(
@@ -2897,12 +3095,14 @@ impl VortexApp {
                                     28.0,
                                     false,
                                     None,
-                                    "Abrir arquivo",
+                                    tr(lang, "Abrir arquivo"),
                                 )
                                 .clicked()
                             {
                                 let _ = open::that(&item.file_path);
                             }
+                        }
+                        CardBtn::PlayPause => {
                             if item.status.is_active() || item.status == DownloadStatus::Queued {
                                 if crate::silicone::silicone_icon_button(
                                     ui,
@@ -2911,7 +3111,7 @@ impl VortexApp {
                                     28.0,
                                     false,
                                     None,
-                                    "Pausar",
+                                    tr(lang, "Pausar"),
                                 )
                                 .clicked()
                                 {
@@ -2927,14 +3127,100 @@ impl VortexApp {
                                 28.0,
                                 true,
                                 None,
-                                "Retomar",
+                                tr(lang, "Retomar"),
                             )
                             .clicked()
                             {
                                 self.manager.resume_download(item.id);
                             }
-                        },
-                    );
+                        }
+                        CardBtn::PrioUp => {
+                            if !item.status.is_finished() {
+                                let can_up = item.priority < MAX_DOWNLOAD_PRIORITY;
+                                let cur_label = tr_priority(lang, item.priority);
+                                ui.add_enabled_ui(can_up, |ui| {
+                                    if crate::silicone::silicone_icon_button(
+                                        ui,
+                                        &pal,
+                                        crate::silicone::SiliconeIcon::ArrowUp,
+                                        28.0,
+                                        false,
+                                        None,
+                                        &format!("Aumentar prioridade (Atual: {cur_label})"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.manager.adjust_download_priority(item.id, 1);
+                                    }
+                                });
+                            }
+                        }
+                        CardBtn::PrioDown => {
+                            if !item.status.is_finished() {
+                                let can_down = item.priority > MIN_DOWNLOAD_PRIORITY;
+                                let cur_label = tr_priority(lang, item.priority);
+                                ui.add_enabled_ui(can_down, |ui| {
+                                    if crate::silicone::silicone_icon_button(
+                                        ui,
+                                        &pal,
+                                        crate::silicone::SiliconeIcon::ArrowDown,
+                                        28.0,
+                                        false,
+                                        None,
+                                        &format!("Diminuir prioridade (Atual: {cur_label})"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.manager.adjust_download_priority(item.id, -1);
+                                    }
+                                });
+                            }
+                        }
+                    };
+
+                    if card_w >= 540.0 {
+                        egui::Sides::new().shrink_left().truncate().show(
+                            ui,
+                            |ui| draw_left(ui),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for btn in [
+                                    CardBtn::Trash,
+                                    CardBtn::Remove,
+                                    CardBtn::Folder,
+                                    CardBtn::Compress,
+                                    CardBtn::Extract,
+                                    CardBtn::Key,
+                                    CardBtn::Open,
+                                    CardBtn::PlayPause,
+                                    CardBtn::PrioUp,
+                                    CardBtn::PrioDown,
+                                ] {
+                                    draw_card_btn(ui, btn);
+                                }
+                            },
+                        );
+                    } else {
+                        ui.horizontal(|ui| draw_left(ui));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for btn in [
+                                CardBtn::PlayPause,
+                                CardBtn::PrioUp,
+                                CardBtn::PrioDown,
+                                CardBtn::Open,
+                                CardBtn::Key,
+                                CardBtn::Extract,
+                                CardBtn::Compress,
+                                CardBtn::Folder,
+                                CardBtn::Remove,
+                                CardBtn::Trash,
+                            ] {
+                                draw_card_btn(ui, btn);
+                            }
+                        });
+                    }
                     if check_changed {
                         if is_checked {
                             self.selected_downloads.insert(item.id);
@@ -2946,7 +3232,7 @@ impl VortexApp {
                         self.selected_id = if is_selected { None } else { Some(item.id) };
                     }
                     ui.add_space(6.0);
-                    crate::silicone::silicone_progress_bar(ui, &pal, frac, bar_color, 10.0);
+                    crate::silicone::silicone_progress_bar(ui, &pal, frac, bar_color, 11.0);
                     ui.add_space(5.0);
                     ui.horizontal_wrapped(|ui| {
                         let size_str = match item.total_bytes {
@@ -2956,7 +3242,7 @@ impl VortexApp {
                         let status_tail = if item.eta_seconds.is_some() && !item.status.is_finished() {
                             format!("ETA {}", format_eta(item.eta_seconds))
                         } else {
-                            item.status.label().to_string()
+                            tr_status(lang, &item.status).to_string()
                         };
                         ui.label(
                             RichText::new(format!(
@@ -2966,6 +3252,72 @@ impl VortexApp {
                             .small()
                             .color(pal.text_secondary),
                         );
+                        if let Some(ref ex_status) = item.extraction_status {
+                            let ex_color = if ex_status.starts_with("Erro")
+                                || ex_status.starts_with("Senha")
+                            {
+                                pal.danger
+                            } else if item.status == DownloadStatus::Extracting {
+                                pal.accent
+                            } else {
+                                pal.success
+                            };
+                            ui.label(RichText::new("•").small().color(pal.text_muted));
+                            ui.label(RichText::new(ex_status).small().color(ex_color));
+                            if ex_status.starts_with("Senha")
+                                && crate::silicone::silicone_small_pill_button(
+                                    ui,
+                                    &pal,
+                                    tr(lang, "Informar Senha"),
+                                )
+                                .clicked()
+                            {
+                                self.pw_edit_input =
+                                    item.extract_password.clone().unwrap_or_default();
+                                self.pw_edit_focus = true;
+                                self.pw_edit_show_chars = false;
+                                self.pw_edit_target = Some(PasswordEditTarget::Download {
+                                    id: item.id,
+                                    name: item.filename.clone(),
+                                    is_finished: item.status.is_finished(),
+                                });
+                            }
+                        }
+                        if item.status == DownloadStatus::Extracting {
+                            ui.add_space(4.0);
+                            if let Some(ex_frac) = item.extraction_progress {
+                                let frac = ex_frac.clamp(0.0, 1.0);
+                                crate::silicone::silicone_progress_bar_width(
+                                    ui,
+                                    &pal,
+                                    frac,
+                                    pal.accent,
+                                    110.0,
+                                    7.0,
+                                );
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", frac * 100.0))
+                                        .small()
+                                        .color(pal.text_muted),
+                                );
+                            } else {
+                                let pulse =
+                                    ((ui.input(|i| i.time) * 1.6).sin() * 0.5 + 0.5) as f32;
+                                crate::silicone::silicone_progress_bar_width(
+                                    ui,
+                                    &pal,
+                                    0.15 + pulse * 0.7,
+                                    pal.accent,
+                                    110.0,
+                                    7.0,
+                                );
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        if let Some(ref err) = item.error {
+                            ui.label(RichText::new("•").small().color(pal.text_muted));
+                            ui.label(RichText::new(err).small().color(pal.danger));
+                        }
                     });
                     return;
                 }
@@ -2984,14 +3336,14 @@ impl VortexApp {
                 let render_action = |app: &mut Self, ui: &mut Ui, action: u8| match action {
                     0 => {
                         if item.status.is_active() || item.status == DownloadStatus::Queued {
-                            if ui.button("Pausar").clicked() {
+                            if ui.button(tr(lang, "Pausar")).clicked() {
                                 app.manager.pause_download(item.id);
                             }
                         } else if matches!(
                             item.status,
                             DownloadStatus::Paused | DownloadStatus::Failed(_)
                         ) {
-                            if accent_button(ui, "Retomar", theme).clicked() {
+                            if accent_button(ui, tr(lang, "Retomar"), theme).clicked() {
                                 app.manager.resume_download(item.id);
                             }
                         }
@@ -3069,7 +3421,7 @@ impl VortexApp {
                         let pw_btn_label = if has_pw { "Senha (OK)" } else { "Senha" };
                         if ui
                             .button(pw_btn_label)
-                            .on_hover_text("Definir ou alterar senha de extração")
+                            .on_hover_text(tr(lang, "Definir ou alterar senha de extração"))
                             .clicked()
                         {
                             app.pw_edit_input = item.extract_password.clone().unwrap_or_default();
@@ -3084,15 +3436,15 @@ impl VortexApp {
                     }
                     3 => {
                         if item.status.is_finished() && item.file_path.exists() {
-                            if ui.button("Abrir").clicked() {
+                            if ui.button(tr(lang, "Abrir")).clicked() {
                                 let _ = open::that(&item.file_path);
                             }
                         }
                     }
                     7 if is_compressible_video => {
                         if ui
-                            .button("Comprimir")
-                            .on_hover_text("Comprimir vídeo preservando máxima qualidade")
+                            .button(tr(lang, "Comprimir"))
+                            .on_hover_text(tr(lang, "Comprimir vídeo"))
                             .clicked()
                         {
                             app.open_video_compress_modal(
@@ -3102,14 +3454,14 @@ impl VortexApp {
                         }
                     }
                     4 => {
-                        if ui.button("Pasta").clicked() {
+                        if ui.button(tr(lang, "Pasta")).clicked() {
                             let _ = open::that(&item.save_dir);
                         }
                     }
                     5 => {
                         if ui
-                            .button("Remover")
-                            .on_hover_text("Remover da lista (mantém o arquivo no disco)")
+                            .button(tr(lang, "Remover"))
+                            .on_hover_text(tr(lang, "Remover da lista (mantém arquivo)"))
                             .clicked()
                         {
                             app.manager.remove_download(item.id, false);
@@ -3120,8 +3472,8 @@ impl VortexApp {
                         }
                     }
                     6 => {
-                        if danger_outline_button(ui, "Excluir", theme)
-                            .on_hover_text("Remover da lista e excluir arquivo(s) do disco")
+                        if danger_outline_button(ui, tr(lang, "Excluir"), theme)
+                            .on_hover_text(tr(lang, "Excluir da lista e do disco"))
                             .clicked()
                         {
                             app.delete_confirm_target =
@@ -3134,7 +3486,7 @@ impl VortexApp {
                     if item.status.is_finished() {
                         return;
                     }
-                    let cur_label = item.priority_label();
+                    let cur_label = tr_priority(lang, item.priority);
                     let can_up = item.priority < MAX_DOWNLOAD_PRIORITY;
                     let can_down = item.priority > MIN_DOWNLOAD_PRIORITY;
                     ui.horizontal(|ui| {
@@ -3167,12 +3519,12 @@ impl VortexApp {
                         ui,
                         |ui| {
                             if styled_toggle(ui, &mut is_checked, "", theme)
-                                .on_hover_text("Selecionar para ações em lote")
+                                .on_hover_text(tr(lang, "Selecionar para ações em lote"))
                                 .changed()
                             {
                                 check_changed = true;
                             }
-                            pill(ui, item.category.label(), to_c32(theme.accent), theme);
+                            pill(ui, tr_category(lang, item.category), to_c32(theme.accent), theme);
                             if let (Some(idx), Some(total)) = (item.part_index, item.part_total) {
                                 pill(
                                     ui,
@@ -3181,7 +3533,7 @@ impl VortexApp {
                                     theme,
                                 );
                             }
-                            pill(ui, item.status.label(), status_color, theme);
+                            pill(ui, tr_status(lang, &item.status), status_color, theme);
                             if !item.status.is_finished() && item.priority != 0 {
                                 let prio_color = if item.priority > 0 {
                                     to_c32(theme.success)
@@ -3190,7 +3542,7 @@ impl VortexApp {
                                 };
                                 pill(
                                     ui,
-                                    &format!("Prioridade: {}", item.priority_label()),
+                                    tr_priority(lang, item.priority),
                                     prio_color,
                                     theme,
                                 );
@@ -3233,7 +3585,7 @@ impl VortexApp {
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .checkbox(&mut is_checked, "")
-                                .on_hover_text("Selecionar para ações em lote")
+                                .on_hover_text(tr(lang, "Selecionar para ações em lote"))
                                 .changed()
                             {
                                 if is_checked {
@@ -3242,7 +3594,7 @@ impl VortexApp {
                                     self.selected_downloads.remove(&item.id);
                                 }
                             }
-                            pill(ui, item.category.label(), to_c32(theme.accent), theme);
+                            pill(ui, tr_category(lang, item.category), to_c32(theme.accent), theme);
                             if ui
                                 .add(
                                     egui::Label::new(
@@ -3264,7 +3616,7 @@ impl VortexApp {
                                     theme,
                                 );
                             }
-                            pill(ui, item.status.label(), status_color, theme);
+                            pill(ui, tr_status(lang, &item.status), status_color, theme);
                             if !item.status.is_finished() && item.priority != 0 {
                                 let prio_color = if item.priority > 0 {
                                     to_c32(theme.success)
@@ -3273,7 +3625,7 @@ impl VortexApp {
                                 };
                                 pill(
                                     ui,
-                                    &format!("Prioridade: {}", item.priority_label()),
+                                    tr_priority(lang, item.priority),
                                     prio_color,
                                     theme,
                                 );
@@ -3369,7 +3721,7 @@ impl VortexApp {
                             }),
                         );
                         if ex_status.starts_with("Senha") {
-                            if ui.small_button("Informar Senha").clicked() {
+                            if ui.small_button(tr(lang, "Informar Senha")).clicked() {
                                 self.pw_edit_input =
                                     item.extract_password.clone().unwrap_or_default();
                                 self.pw_edit_focus = true;
@@ -3570,8 +3922,7 @@ impl VortexApp {
                                 }
                             }
                         }
-                        if ui
-                            .button(format!("Pausar ({pkg_sel_count})"))
+                        if styled_button(ui, format!("Pausar ({pkg_sel_count})"), theme)
                             .on_hover_text("Pausar todas as partes dos pacotes selecionados")
                             .clicked()
                         {
@@ -3581,8 +3932,7 @@ impl VortexApp {
                                 }
                             }
                         }
-                        if ui
-                            .button(format!("Remover ({pkg_sel_count})"))
+                        if styled_button(ui, format!("Remover ({pkg_sel_count})"), theme)
                             .on_hover_text("Remover pacotes selecionados da lista (mantém arquivos no disco)")
                             .clicked()
                         {
@@ -3671,7 +4021,7 @@ impl VortexApp {
                 let mut pkg_frame = crate::glass::card_frame(theme, ui_style, Margin::same(14));
                 if ui_style == UiStyle::Classic {
                     pkg_frame = pkg_frame.stroke(pkg_stroke);
-                } else if ui_style == UiStyle::SoftSilicone && pkg_checked {
+                } else if ui_style.is_silicone() && pkg_checked {
                     pkg_frame = pkg_frame.fill(crate::silicone::silicone_selected_card_fill(theme));
                 } else if pkg_checked {
                     pkg_frame = pkg_frame.fill(crate::glass::glass_selected_card_fill(theme, 0.14));
@@ -3742,8 +4092,8 @@ impl VortexApp {
                                     "Extrair com...".to_string()
                                 };
                                 ui.add_enabled_ui(!pkg_extracting, |ui| {
-                                    if ui_style == UiStyle::SoftSilicone {
-                                        let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                                    if ui_style.is_silicone() {
+                                        let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
                                         crate::silicone::silicone_dropdown(
                                             ui,
                                             ("pkg_ext_now", pkg.id),
@@ -4093,7 +4443,7 @@ impl VortexApp {
 
                         if expanded {
                             ui.add_space(6.0);
-                            if ui_style != UiStyle::SoftSilicone {
+                            if !ui_style.is_silicone() {
                                 ui.separator();
                             }
                             for p in parts {
@@ -4118,6 +4468,7 @@ impl VortexApp {
     }
 
     fn render_link_grabber_view(&mut self, ui: &mut Ui, snap: &ManagerSnapshot, theme: &ThemeConfig) {
+        let lang = self.lang();
         let ui_style = crate::glass::active_ui_style(ui.ctx());
         let is_glass = ui_style == UiStyle::LiquidGlass;
         ui.heading(if is_glass {
@@ -4154,18 +4505,18 @@ impl VortexApp {
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if accent_button(ui, "Analisar Links", theme).clicked() {
+                    if accent_button(ui, tr(lang, "Analisar Links"), theme).clicked() {
                         let txt = self.grabber_input.clone();
                         self.manager.probe_text_into_grabber(txt, HashMap::new());
                     }
-                    if styled_button(ui, "Colar da Área de Transferência", theme).clicked() {
+                    if styled_button(ui, tr(lang, "Colar da Área de Transferência"), theme).clicked() {
                         if let Ok(mut cb) = arboard::Clipboard::new() {
                             if let Ok(t) = cb.get_text() {
                                 self.grabber_input = t;
                             }
                         }
                     }
-                    if styled_button(ui, "Limpar Lista", theme).clicked() {
+                    if styled_button(ui, tr(lang, "Limpar Lista"), theme).clicked() {
                         self.manager.grabbed_links.write().clear();
                     }
                 });
@@ -4188,7 +4539,7 @@ impl VortexApp {
         grabber_opts_frame.show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 centered_wrap_row(ui, 10.0, 8.0, |ui| {
-                    ui.label("Destino:");
+                    ui.label(tr(lang, "Destino:"));
                     styled_text_edit(
                         ui,
                         "grabber_save_dir_input",
@@ -4198,15 +4549,15 @@ impl VortexApp {
                         false,
                         theme,
                     );
-                    if styled_button(ui, "Procurar", theme).clicked() {
+                    if styled_button(ui, tr(lang, "Procurar"), theme).clicked() {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                             self.grabber_save_dir = folder.to_string_lossy().to_string();
                         }
                     }
 
                     let grab_ext_lbl = extractor_display_name(&self.grabber_extractor_id, &extractors);
-                    if ui_style == UiStyle::SoftSilicone {
-                        let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                    if ui_style.is_silicone() {
+                        let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
                         crate::silicone::silicone_dropdown(
                             ui,
                             "grabber_ext",
@@ -4454,7 +4805,7 @@ impl VortexApp {
                         .color(to_c32(theme.accent))
                         .strong(),
                 );
-                if styled_small_button(ui, "Cancelar", theme).clicked() {
+                if styled_small_button(ui, tr(lang, "Cancelar"), theme).clicked() {
                     *cancel_auto_out = true;
                 }
             }
@@ -4472,7 +4823,7 @@ impl VortexApp {
             .collect();
         let render_grabber_start_btn = |app: &mut Self, ui: &mut Ui| {
             if selected_count > 0
-                && accent_button(ui, format!("Iniciar Download ({selected_count})"), theme)
+                && accent_button(ui, format!("{} ({selected_count})", tr(lang, "Baixar")), theme)
                     .clicked()
             {
                 let dir = PathBuf::from(&app.grabber_save_dir);
@@ -4806,17 +5157,14 @@ impl VortexApp {
     }
 
     fn render_media_view(&mut self, ui: &mut Ui, snap: &ManagerSnapshot, theme: &ThemeConfig) {
+        let lang = self.lang();
         ScrollArea::vertical()
             .id_salt("media_view_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
         let ui_style = crate::glass::active_ui_style(ui.ctx());
         let is_glass = ui_style == UiStyle::LiquidGlass;
-        ui.heading(if is_glass {
-            "Vídeos & Mídias"
-        } else {
-            "Downloader Universal de Vídeos & Mídias"
-        });
+        ui.heading(tr(lang, "Vídeos & Mídias"));
         if !is_glass {
             ui.label(
                 RichText::new(
@@ -4875,7 +5223,7 @@ impl VortexApp {
                 });
                 ui.add_space(8.0);
                 centered_wrap_row(ui, 10.0, 8.0, |ui| {
-                    ui.label("Salvar em:");
+                    ui.label(tr(lang, "Salvar em:"));
                     styled_text_edit(
                         ui,
                         "media_save_dir_input",
@@ -4885,7 +5233,7 @@ impl VortexApp {
                         false,
                         theme,
                     );
-                    if styled_button(ui, "Procurar", theme).clicked() {
+                    if styled_button(ui, tr(lang, "Procurar"), theme).clicked() {
                         if let Some(p) = rfd::FileDialog::new().pick_folder() {
                             self.media_save_dir = p.to_string_lossy().to_string();
                         }
@@ -4893,7 +5241,7 @@ impl VortexApp {
                 });
                 ui.add_space(8.0);
                 centered_wrap_row(ui, 14.0, 8.0, |ui| {
-                    styled_toggle(ui, &mut self.media_audio_only, "Somente Áudio (MP3)", theme);
+                    styled_toggle(ui, &mut self.media_audio_only, tr(lang, "Somente Áudio (MP3)"), theme);
                     styled_toggle(ui, &mut self.media_embed_subs, "Embutir Legendas", theme);
                 });
                 ui.add_space(10.0);
@@ -4906,7 +5254,7 @@ impl VortexApp {
                                 if is_probing {
                                     "Analisando..."
                                 } else {
-                                    "Analisar Formatos (yt-dlp)"
+                                    tr(lang, "Analisar Formatos (yt-dlp)")
                                 },
                                 theme,
                             )
@@ -4929,7 +5277,7 @@ impl VortexApp {
                         }
                     }
 
-                    if accent_button(ui, "Baixar Melhor Qualidade Agora", theme).clicked() {
+                    if accent_button(ui, tr(lang, "Baixar"), theme).clicked() {
                         let url = self.media_url.trim().to_string();
                         if !url.is_empty() {
                             let is_hls = url.to_lowercase().contains(".m3u8");
@@ -4949,7 +5297,7 @@ impl VortexApp {
                         }
                     }
 
-                    if styled_button(ui, "Comprimir Vídeo Local", theme)
+                    if styled_button(ui, tr(lang, "Comprimir Vídeo"), theme)
                         .on_hover_text("Escolher um vídeo no PC e comprimir por nível ou tamanho alvo mantendo máxima qualidade")
                         .clicked()
                     {
@@ -5078,12 +5426,17 @@ impl VortexApp {
     }
 
     fn render_extractors_view(&mut self, ui: &mut Ui, theme: &ThemeConfig) {
+        let lang = self.lang();
+        ScrollArea::vertical()
+            .id_salt("extractors_view_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         let ui_style = crate::glass::active_ui_style(ui.ctx());
         let is_glass = ui_style == UiStyle::LiquidGlass;
         ui.heading(if is_glass {
-            "Extratores"
+            tr(lang, "Extratores")
         } else {
-            "Extratores & Plugins Pós-Download"
+            tr(lang, "Extratores & Plugins")
         });
         if !is_glass {
             ui.label(
@@ -5143,8 +5496,8 @@ impl VortexApp {
                             .map(|e| (e.id.clone(), e.name.clone()))
                             .collect();
                         let cur_label = extractor_display_name(&settings.default_extractor_id, &settings.extractors);
-                        if ui_style == UiStyle::SoftSilicone {
-                            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                        if ui_style.is_silicone() {
+                            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
                             crate::silicone::silicone_dropdown(
                                 ui,
                                 "default_ext_combo",
@@ -5206,7 +5559,7 @@ impl VortexApp {
 
         ui.add_space(10.0);
 
-        ScrollArea::vertical().show(ui, |ui| {
+        {
             let ui_style = crate::glass::active_ui_style(ui.ctx());
             let mut ext_changed = false;
             {
@@ -5361,6 +5714,7 @@ impl VortexApp {
             if ext_changed {
                 let _ = self.manager.save_current_settings();
             }
+        }
         });
     }
 
@@ -5583,7 +5937,7 @@ impl VortexApp {
                     });
 
                 ui.add_space(6.0);
-                if crate::glass::active_ui_style(ui.ctx()) != UiStyle::SoftSilicone {
+                if !crate::glass::active_ui_style(ui.ctx()).is_silicone() {
                     ui.separator();
                 }
                 ui.add_space(6.0);
@@ -5835,6 +6189,7 @@ impl VortexApp {
     }
 
     fn render_themes_view(&mut self, ui: &mut Ui, theme: &ThemeConfig) {
+        let lang = self.lang();
         ScrollArea::vertical()
             .id_salt("themes_view_scroll")
             .auto_shrink([false, false])
@@ -5842,9 +6197,9 @@ impl VortexApp {
         let ui_style = crate::glass::active_ui_style(ui.ctx());
         let is_glass = ui_style == UiStyle::LiquidGlass;
         ui.heading(if is_glass {
-            "Tema & Interface"
+            tr(lang, "Tema")
         } else {
-            "Theme Studio — Personalização Visual"
+            tr(lang, "Personalizar Tema")
         });
         if !is_glass {
             ui.label(
@@ -5861,7 +6216,7 @@ impl VortexApp {
             let mut do_restart = false;
             let mut send_diag = false;
             centered_wrap_row(ui, 10.0, 8.0, |ui| {
-                ui.label(RichText::new("Estilo da Interface:").strong());
+                ui.label(RichText::new(format!("{}:", tr(lang, "Estilo da Interface"))).strong());
                 for st in UiStyle::ALL {
                     let selected = st == ui_style;
                     let lbl = crate::glass::ui_style_label(st);
@@ -5876,17 +6231,12 @@ impl VortexApp {
                 }
                 if ui_style != self.boot_ui_style {
                     ui.add_space(6.0);
-                    let restart_lbl = if ui_style.is_modern() {
-                        "Reiniciar"
-                    } else {
-                        "Reiniciar para aplicar janela"
-                    };
-                    if accent_button(ui, restart_lbl, theme).clicked() {
+                    if accent_button(ui, tr(lang, "Reiniciar"), theme).clicked() {
                         do_restart = true;
                     }
                 }
-                if styled_button(ui, "Enviar Diagnóstico", theme)
-                    .on_hover_text("Envia um relatório técnico 100% anônimo via GitHub Issue")
+                if styled_button(ui, tr(lang, "Enviar Diagnóstico"), theme)
+                    .on_hover_text(tr(lang, "Enviar relatório técnico 100% anônimo via GitHub Issue"))
                     .clicked()
                 {
                     send_diag = true;
@@ -5894,6 +6244,7 @@ impl VortexApp {
             });
             let style_desc = match ui_style {
                 UiStyle::SoftSilicone => "O modo Soft Silicone usa acabamento tátil fosco em relevo 3D, cavidades suaves e cantos orgânicos em qualquer tema.",
+                UiStyle::SoftSilicone2 => "O modo Soft Silicone 2 replica estética tátil 3D de porcelana moldada com sombra direcional baixo-esquerda, bezel elevado e brilho mint.",
                 UiStyle::LiquidGlass => "O modo Liquid Glass usa janela sem bordas nativas, relevo translúcido e botões em cápsula com troca instantânea.",
                 UiStyle::Classic => "O modo Clássica usa janelas e controles tradicionais com bordas nítidas e troca instantânea.",
             };
@@ -6009,24 +6360,70 @@ impl VortexApp {
     }
 
     fn render_settings_view(&mut self, ui: &mut Ui, theme: &ThemeConfig) {
+        let lang = self.lang();
         ScrollArea::vertical()
             .id_salt("settings_view_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
         let ui_style = crate::glass::active_ui_style(ui.ctx());
         let is_glass = ui_style == UiStyle::LiquidGlass;
-        ui.heading(if is_glass {
-            "Configurações"
-        } else {
-            "Configurações Gerais"
-        });
+        let _ = is_glass;
+        ui.heading(tr(lang, "Configurações"));
         ui.add_space(8.0);
         let mut changed = false;
         {
             let mut s = self.manager.settings.write();
+            let sys_lang = detect_system_language();
             crate::glass::card_frame(theme, ui_style, Margin::same(14))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Diretórios & Categorias").strong());
+                    let cur_lang_label = language_option_label(s.language, sys_lang);
+                    centered_wrap_row(ui, 10.0, 8.0, |ui| {
+                        ui.label(RichText::new(format!("{}:", tr(lang, "Idioma"))).strong());
+                        if ui_style.is_silicone() {
+                            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
+                            crate::silicone::silicone_dropdown(
+                                ui,
+                                "settings_language",
+                                theme,
+                                &cur_lang_label,
+                                200.0,
+                                |ui| {
+                                    for l in AppLanguage::ALL {
+                                        let lbl = language_option_label(l, sys_lang);
+                                        if crate::silicone::silicone_dropdown_item(
+                                            ui,
+                                            &pal,
+                                            &lbl,
+                                            s.language == l,
+                                        )
+                                        .clicked()
+                                            && s.language != l
+                                        {
+                                            s.language = l;
+                                            changed = true;
+                                        }
+                                    }
+                                },
+                            );
+                        } else {
+                            egui::ComboBox::from_id_salt("settings_language")
+                                .selected_text(cur_lang_label)
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    for l in AppLanguage::ALL {
+                                        let lbl = language_option_label(l, sys_lang);
+                                        if ui.selectable_value(&mut s.language, l, lbl).changed() {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if !ui_style.is_modern() {
+                        ui.separator();
+                    }
+                    ui.label(RichText::new(tr(lang, "Pasta padrão de downloads:")).strong());
                     centered_wrap_row(ui, 10.0, 8.0, |ui| {
                         let mut dir_str = s.default_download_dir.to_string_lossy().to_string();
                         if styled_text_edit(
@@ -6043,7 +6440,7 @@ impl VortexApp {
                             s.default_download_dir = PathBuf::from(dir_str);
                             changed = true;
                         }
-                        if styled_button(ui, "Escolher Pasta", theme).clicked() {
+                        if styled_button(ui, tr(lang, "Procurar"), theme).clicked() {
                             if let Some(p) = rfd::FileDialog::new().pick_folder() {
                                 s.default_download_dir = p;
                                 changed = true;
@@ -6053,11 +6450,7 @@ impl VortexApp {
                     changed |= styled_toggle(
                         ui,
                         &mut s.categorize_into_subfolders,
-                        if ui_style.is_modern() {
-                            "Organizar por categoria"
-                        } else {
-                            "Organizar downloads por categoria (Videos, Archives, Programs...)"
-                        },
+                        tr(lang, "Organizar por categoria"),
                         theme,
                     ).changed();
 
@@ -6065,16 +6458,12 @@ impl VortexApp {
                     if !ui_style.is_modern() {
                         ui.separator();
                     }
-                    ui.label(RichText::new("Motor & Rede").strong());
+                    ui.label(RichText::new(tr(lang, "Motor & Rede")).strong());
                     changed |= styled_slider(
                         ui,
                         &mut s.max_concurrent_downloads,
                         1..=12,
-                        if ui_style.is_modern() {
-                            "Downloads simultâneos"
-                        } else {
-                            "Downloads simultâneos na fila"
-                        },
+                        tr(lang, "Downloads simultâneos"),
                         "",
                         theme,
                     )
@@ -6083,11 +6472,7 @@ impl VortexApp {
                         ui,
                         &mut s.default_connections,
                         1..=32,
-                        if ui_style.is_modern() {
-                            "Conexões por arquivo"
-                        } else {
-                            "Conexões por arquivo (segmentação)"
-                        },
+                        tr(lang, "Conexões por download"),
                         "",
                         theme,
                     )
@@ -6134,8 +6519,8 @@ impl VortexApp {
                             CloseToTrayMode::Always,
                             CloseToTrayMode::Never,
                         ];
-                        if ui_style == UiStyle::SoftSilicone {
-                            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                        if ui_style.is_silicone() {
+                            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
                             crate::silicone::silicone_dropdown(
                                 ui,
                                 "close_to_tray_mode",
@@ -6211,8 +6596,8 @@ impl VortexApp {
                                 }
                             }
                         }
-                        if ui_style == UiStyle::SoftSilicone {
-                            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                        if ui_style.is_silicone() {
+                            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
                             if magnet_registered {
                                 crate::silicone::silicone_alert_pill(
                                     ui,
@@ -6434,8 +6819,9 @@ impl VortexApp {
                     ui.label("Checksum esperado (sha256:... ou md5:...):");
                     styled_text_edit(ui, "new_http_csum_input", &mut self.new_http_checksum, "", f32::INFINITY, false, theme);
                     let modal_ext_lbl = extractor_display_name(&self.new_http_extractor_id, &extractors);
-                    if crate::glass::active_ui_style(ui.ctx()) == UiStyle::SoftSilicone {
-                        let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                    let modal_ui_style = crate::glass::active_ui_style(ui.ctx());
+                    if modal_ui_style.is_silicone() {
+                        let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, modal_ui_style);
                         crate::silicone::silicone_dropdown(
                             ui,
                             "modal_ext_combo",
@@ -6580,8 +6966,9 @@ impl VortexApp {
             .show(ctx, |ui| {
                 ui.set_min_width(430.0);
                 if prompt.wrong_password {
-                    if crate::glass::active_ui_style(ui.ctx()) == UiStyle::SoftSilicone {
-                        let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                    let modal_ui_style = crate::glass::active_ui_style(ui.ctx());
+                    if modal_ui_style.is_silicone() {
+                        let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, modal_ui_style);
                         crate::silicone::silicone_alert_pill(
                             ui,
                             &pal,
@@ -6860,6 +7247,7 @@ impl VortexApp {
     }
 
     fn render_delete_confirm_modal(&mut self, ctx: &egui::Context, theme: &ThemeConfig) {
+        let lang = self.lang();
         let Some(target) = self.delete_confirm_target.clone() else {
             return;
         };
@@ -6869,7 +7257,7 @@ impl VortexApp {
             return;
         }
 
-        styled_window("Excluir do Disco", theme, ctx)
+        styled_window(tr(lang, "Excluir do Disco"), theme, ctx)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -6878,7 +7266,7 @@ impl VortexApp {
                 match &target {
                     DeleteConfirmTarget::Download(entry) => {
                         ui.label(
-                            RichText::new("Deseja remover este download e apagar o arquivo do disco?")
+                            RichText::new(tr(lang, "Deseja remover este download e apagar o arquivo do disco?"))
                                 .color(to_c32(theme.text_primary)),
                         );
                         ui.add_space(6.0);
@@ -6914,11 +7302,11 @@ impl VortexApp {
                         }
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_button(ui, "Cancelar", theme).clicked() {
+                            if styled_button(ui, tr(lang, "Cancelar"), theme).clicked() {
                                 self.delete_confirm_target = None;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if danger_button(ui, "Excluir do disco", theme).clicked() {
+                                if danger_button(ui, tr(lang, "Excluir do disco"), theme).clicked() {
                                     self.manager.remove_download(entry.id, true);
                                     self.selected_downloads.remove(&entry.id);
                                     if self.selected_id == Some(entry.id) {
@@ -6926,7 +7314,7 @@ impl VortexApp {
                                     }
                                     self.delete_confirm_target = None;
                                 }
-                                if styled_button(ui, "Remover só da lista", theme).clicked() {
+                                if styled_button(ui, tr(lang, "Remover só da lista"), theme).clicked() {
                                     self.manager.remove_download(entry.id, false);
                                     self.selected_downloads.remove(&entry.id);
                                     if self.selected_id == Some(entry.id) {
@@ -6975,13 +7363,13 @@ impl VortexApp {
                         }
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_button(ui, "Cancelar", theme).clicked() {
+                            if styled_button(ui, tr(lang, "Cancelar"), theme).clicked() {
                                 self.delete_confirm_target = None;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if danger_button(
                                     ui,
-                                    format!("Excluir {count} do disco"),
+                                    format!("{} {count}", tr(lang, "Excluir do disco")),
                                     theme,
                                 )
                                 .clicked()
@@ -6995,7 +7383,7 @@ impl VortexApp {
                                     }
                                     self.delete_confirm_target = None;
                                 }
-                                if styled_button(ui, format!("Remover {count} só da lista"), theme).clicked() {
+                                if styled_button(ui, format!("{} ({count})", tr(lang, "Remover só da lista")), theme).clicked() {
                                     for entry in entries {
                                         self.manager.remove_download(entry.id, false);
                                         self.selected_downloads.remove(&entry.id);
@@ -7029,16 +7417,16 @@ impl VortexApp {
                         );
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_button(ui, "Cancelar", theme).clicked() {
+                            if styled_button(ui, tr(lang, "Cancelar"), theme).clicked() {
                                 self.delete_confirm_target = None;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if danger_button(ui, "Excluir do disco", theme).clicked() {
+                                if danger_button(ui, tr(lang, "Excluir do disco"), theme).clicked() {
                                     self.manager.remove_package(entry.id, true);
                                     self.selected_packages.remove(&entry.id);
                                     self.delete_confirm_target = None;
                                 }
-                                if styled_button(ui, "Remover só da lista", theme).clicked() {
+                                if styled_button(ui, tr(lang, "Remover só da lista"), theme).clicked() {
                                     self.manager.remove_package(entry.id, false);
                                     self.selected_packages.remove(&entry.id);
                                     self.delete_confirm_target = None;
@@ -7077,13 +7465,13 @@ impl VortexApp {
                         });
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if styled_button(ui, "Cancelar", theme).clicked() {
+                            if styled_button(ui, tr(lang, "Cancelar"), theme).clicked() {
                                 self.delete_confirm_target = None;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if danger_button(
                                     ui,
-                                    format!("Excluir {count} do disco"),
+                                    format!("{} {count}", tr(lang, "Excluir do disco")),
                                     theme,
                                 )
                                 .clicked()
@@ -7094,7 +7482,7 @@ impl VortexApp {
                                     }
                                     self.delete_confirm_target = None;
                                 }
-                                if styled_button(ui, format!("Remover {count} só da lista"), theme).clicked() {
+                                if styled_button(ui, format!("{} ({count})", tr(lang, "Remover só da lista")), theme).clicked() {
                                     for entry in entries {
                                         self.manager.remove_package(entry.id, false);
                                         self.selected_packages.remove(&entry.id);
@@ -7442,7 +7830,7 @@ impl VortexApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().slider_width = 240.0;
                                 let mut pct = (self.compress_target_ratio * 100.0).round();
-                                if modal_ui_style == UiStyle::SoftSilicone {
+                                if modal_ui_style.is_silicone() {
                                     if styled_slider(ui, &mut pct, 10.0..=95.0, "", "%", theme).changed() {
                                         self.compress_target_ratio = (pct / 100.0).clamp(0.10, 0.95);
                                     }
@@ -7543,8 +7931,8 @@ impl VortexApp {
                                     VideoCompressionCodec::Hevc,
                                     VideoCompressionCodec::H264,
                                 ];
-                                if modal_ui_style == UiStyle::SoftSilicone {
-                                    let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                                if modal_ui_style.is_silicone() {
+                                    let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, modal_ui_style);
                                     crate::silicone::silicone_dropdown(
                                         ui,
                                         "compress_codec_combo",
@@ -7596,8 +7984,8 @@ impl VortexApp {
 
                             if let Some(ref err) = self.compress_error {
                                 ui.add_space(4.0);
-                                if modal_ui_style == UiStyle::SoftSilicone {
-                                    let pal = crate::silicone::SiliconePalette::from_theme(theme);
+                                if modal_ui_style.is_silicone() {
+                                    let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, modal_ui_style);
                                     crate::silicone::silicone_alert_pill(
                                         ui,
                                         &pal,
@@ -7935,7 +8323,8 @@ impl VortexApp {
 
 fn accent_button(ui: &mut Ui, text: impl Into<String>, theme: &ThemeConfig) -> egui::Response {
     let text = text.into();
-    match crate::glass::active_ui_style(ui.ctx()) {
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    match ui_style {
         UiStyle::LiquidGlass => {
             let acc = to_c32(theme.accent);
             return crate::glass::glass_button(
@@ -7947,8 +8336,8 @@ fn accent_button(ui: &mut Ui, text: impl Into<String>, theme: &ThemeConfig) -> e
                 theme.dark_mode,
             );
         }
-        UiStyle::SoftSilicone => {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+        UiStyle::SoftSilicone | UiStyle::SoftSilicone2 => {
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
             return crate::silicone::silicone_pill_button(ui, &pal, &text, None, true, None);
         }
         UiStyle::Classic => {}
@@ -7961,7 +8350,8 @@ fn accent_button(ui: &mut Ui, text: impl Into<String>, theme: &ThemeConfig) -> e
 
 fn danger_button(ui: &mut Ui, text: impl Into<String>, theme: &ThemeConfig) -> egui::Response {
     let text = text.into();
-    match crate::glass::active_ui_style(ui.ctx()) {
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    match ui_style {
         UiStyle::LiquidGlass => {
             let err = to_c32(theme.error);
             return crate::glass::glass_button(
@@ -7973,8 +8363,8 @@ fn danger_button(ui: &mut Ui, text: impl Into<String>, theme: &ThemeConfig) -> e
                 theme.dark_mode,
             );
         }
-        UiStyle::SoftSilicone => {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+        UiStyle::SoftSilicone | UiStyle::SoftSilicone2 => {
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
             return crate::silicone::silicone_pill_button(
                 ui,
                 &pal,
@@ -7999,7 +8389,8 @@ fn danger_outline_button(
 ) -> egui::Response {
     let text = text.into();
     let err_c = to_c32(theme.error);
-    match crate::glass::active_ui_style(ui.ctx()) {
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    match ui_style {
         UiStyle::LiquidGlass => {
             return crate::glass::glass_button(
                 ui,
@@ -8010,8 +8401,8 @@ fn danger_outline_button(
                 theme.dark_mode,
             );
         }
-        UiStyle::SoftSilicone => {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+        UiStyle::SoftSilicone | UiStyle::SoftSilicone2 => {
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
             return crate::silicone::silicone_pill_button(
                 ui,
                 &pal,
@@ -8033,9 +8424,10 @@ fn danger_outline_button(
 
 fn styled_button(ui: &mut Ui, text: impl Into<String>, theme: &ThemeConfig) -> egui::Response {
     let text = text.into();
-    match crate::glass::active_ui_style(ui.ctx()) {
-        UiStyle::SoftSilicone => {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    match ui_style {
+        UiStyle::SoftSilicone | UiStyle::SoftSilicone2 => {
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
             crate::silicone::silicone_pill_button(ui, &pal, &text, None, false, None)
         }
         UiStyle::LiquidGlass => crate::glass::glass_secondary_button(ui, &text, theme),
@@ -8045,9 +8437,10 @@ fn styled_button(ui: &mut Ui, text: impl Into<String>, theme: &ThemeConfig) -> e
 
 fn styled_small_button(ui: &mut Ui, text: impl Into<String>, theme: &ThemeConfig) -> egui::Response {
     let text = text.into();
-    match crate::glass::active_ui_style(ui.ctx()) {
-        UiStyle::SoftSilicone => {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    match ui_style {
+        UiStyle::SoftSilicone | UiStyle::SoftSilicone2 => {
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
             crate::silicone::silicone_small_pill_button(ui, &pal, &text)
         }
         UiStyle::LiquidGlass => crate::glass::glass_secondary_button(ui, &text, theme),
@@ -8061,8 +8454,9 @@ fn styled_toggle(
     label: &str,
     theme: &ThemeConfig,
 ) -> egui::Response {
-    if crate::glass::active_ui_style(ui.ctx()) == UiStyle::SoftSilicone {
-        let pal = crate::silicone::SiliconePalette::from_theme(theme);
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    if ui_style.is_silicone() {
+        let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
         if label.is_empty() {
             crate::silicone::silicone_checkbox(ui, &pal, checked)
         } else {
@@ -8082,8 +8476,9 @@ fn styled_text_edit(
     password: bool,
     theme: &ThemeConfig,
 ) -> egui::Response {
-    if crate::glass::active_ui_style(ui.ctx()) == UiStyle::SoftSilicone {
-        let pal = crate::silicone::SiliconePalette::from_theme(theme);
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    if ui_style.is_silicone() {
+        let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
         crate::silicone::silicone_text_input(ui, id_salt, &pal, text, hint, width, password, false)
     } else {
         let mut te = egui::TextEdit::singleline(text)
@@ -8106,8 +8501,9 @@ fn styled_text_edit_multiline(
     monospace: bool,
     theme: &ThemeConfig,
 ) -> egui::Response {
-    if crate::glass::active_ui_style(ui.ctx()) == UiStyle::SoftSilicone {
-        let pal = crate::silicone::SiliconePalette::from_theme(theme);
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    if ui_style.is_silicone() {
+        let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
         crate::silicone::silicone_text_input_multiline(
             ui, id_salt, &pal, text, hint, rows, width, monospace,
         )
@@ -8133,8 +8529,9 @@ fn styled_slider<Num: egui::emath::Numeric>(
     suffix: &str,
     theme: &ThemeConfig,
 ) -> egui::Response {
-    if crate::glass::active_ui_style(ui.ctx()) == UiStyle::SoftSilicone {
-        let pal = crate::silicone::SiliconePalette::from_theme(theme);
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    if ui_style.is_silicone() {
+        let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
         crate::silicone::silicone_slider(ui, &pal, value, range, label, suffix)
     } else {
         let mut s = egui::Slider::new(value, range).text(label);
@@ -8159,9 +8556,19 @@ fn centered_wrap_row(
 }
 
 fn styled_window<'a>(title: &'a str, theme: &ThemeConfig, ctx: &egui::Context) -> egui::Window<'a> {
-    let w = egui::Window::new(title);
-    if crate::glass::active_ui_style(ctx) == UiStyle::SoftSilicone {
-        w.frame(crate::silicone::silicone_panel_frame(theme, Margin::same(16)))
+    let vp = ctx.content_rect();
+    let max_w = (vp.width() - 24.0).max(280.0);
+    let max_h = (vp.height() - 24.0).max(220.0);
+    let w = egui::Window::new(title)
+        .max_width(max_w)
+        .max_height(max_h);
+    let ui_style = crate::glass::active_ui_style(ctx);
+    if ui_style.is_silicone() {
+        w.frame(crate::silicone::silicone_panel_frame_for_style(
+            theme,
+            ui_style,
+            Margin::same(16),
+        ))
     } else {
         w
     }
@@ -8286,8 +8693,18 @@ fn silicone_nav_item(
         return;
     }
 
-    let w = ui.available_width().max(110.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    let avail_w = ui.available_width();
+    let w = (avail_w - 4.0).max(110.0);
+    let left_pad = ((avail_w - w) * 0.5).max(0.0);
+    let (rect, resp) = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if left_pad > 0.0 {
+                ui.add_space(left_pad);
+            }
+            ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click())
+        })
+        .inner;
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
@@ -8319,7 +8736,7 @@ fn silicone_nav_item(
             0.0
         };
         let cy = rect.center().y + y_shift - 1.0;
-        let icon_color = if selected { pal.accent } else { pal.text_secondary };
+        let icon_color = if selected { pal.accent_ink } else { pal.text_secondary };
         let text_color = if selected { pal.text_primary } else { pal.text_secondary };
         crate::silicone::paint_icon(
             ui.painter(),
@@ -8481,13 +8898,32 @@ fn pill_with_size(
 ) -> egui::Response {
     let ui_style = crate::glass::active_ui_style(ui.ctx());
     let is_modern = ui_style.is_modern();
-    let galley = egui::WidgetText::from(RichText::new(text).small().strong().color(color))
+    let dark_mode = ui.visuals().dark_mode;
+    let base_bg = ui.visuals().panel_fill;
+    let bg_alpha = if dark_mode {
+        if is_modern { 46 } else { 32 }
+    } else if is_modern {
+        76
+    } else {
+        52
+    };
+    let text_color = if dark_mode {
+        color
+    } else {
+        let pill_bg = crate::silicone::mix(
+            base_bg,
+            Color32::from_rgb(color.r(), color.g(), color.b()),
+            bg_alpha as f32 / 255.0,
+        );
+        crate::silicone::ensure_readable_on(color, pill_bg, 4.8)
+    };
+    let galley = egui::WidgetText::from(RichText::new(text).small().strong().color(text_color))
         .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small);
     let desired = Vec2::new(galley.size().x + pad.x * 2.0, (galley.size().y + pad.y * 2.0).max(min_height));
     let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
     if ui.is_rect_visible(rect) {
         let cr = if is_modern { corner_radius.max(12) } else { corner_radius };
-        let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if is_modern { 46 } else { 32 });
+        let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), bg_alpha);
         let stroke = if is_modern {
             Stroke::NONE
         } else {
@@ -8504,7 +8940,7 @@ fn pill_with_size(
             rect.center().x - galley.size().x * 0.5,
             rect.center().y - galley.size().y * 0.5,
         );
-        ui.painter().galley(text_pos, galley, color);
+        ui.painter().galley(text_pos, galley, text_color);
     }
     response
 }
@@ -8561,9 +8997,29 @@ fn draw_speed_monitor_pill(
         f32::INFINITY,
         egui::TextStyle::Body,
     );
+    let dl_ref_w = egui::WidgetText::from(RichText::new("DL 999.9 MB/s").strong())
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        )
+        .size()
+        .x;
+    let ul_ref_w = egui::WidgetText::from(RichText::new("UL 999.9 MB/s"))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        )
+        .size()
+        .x;
+    let dl_w = dl_galley.size().x.max(dl_ref_w);
+    let ul_w = ul_galley.size().x.max(ul_ref_w);
     let pad_x = ui.spacing().button_padding.x;
     let gap = ui.spacing().item_spacing.x;
-    let total_w = pad_x * 2.0 + dl_galley.size().x + gap + ul_galley.size().x;
+    let total_w = pad_x * 2.0 + dl_w + gap + ul_w;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(total_w, button_h), Sense::hover());
     if ui.is_rect_visible(rect) {
         let (fill, stroke) = if ui_style == UiStyle::LiquidGlass {
@@ -8588,7 +9044,7 @@ fn draw_speed_monitor_pill(
             rect.center().y - dl_galley.size().y * 0.5,
         );
         let ul_pos = egui::pos2(
-            dl_pos.x + dl_galley.size().x + gap,
+            dl_pos.x + dl_w + gap,
             rect.center().y - ul_galley.size().y * 0.5,
         );
         ui.painter().galley(dl_pos, dl_galley, dl_color);
@@ -8608,15 +9064,17 @@ fn render_media_tools_bar(
     let mut rects = [egui::Rect::NOTHING; 4];
     let button_h = ui_button_height(ui);
     let radius = theme.corner_radius.round().clamp(0.0, 24.0) as u8;
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    let is_silicone = ui_style.is_silicone();
     ui.horizontal_wrapped(|ui| {
-        if crate::glass::active_ui_style(ui.ctx()) == UiStyle::SoftSilicone {
+        if is_silicone {
             ui.spacing_mut().interact_size.y = 32.0;
             ui.spacing_mut().item_spacing.x = 10.0;
         } else {
             ui.spacing_mut().interact_size.y = button_h;
         }
-        if crate::glass::active_ui_style(ui.ctx()) == UiStyle::SoftSilicone {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+        if is_silicone {
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
             rects[0] = crate::silicone::silicone_alert_pill(
                 ui,
                 &pal,
@@ -8645,8 +9103,8 @@ fn render_media_tools_bar(
             on_yt_dlp();
         }
         ui.add_space(8.0);
-        if crate::glass::active_ui_style(ui.ctx()) == UiStyle::SoftSilicone {
-            let pal = crate::silicone::SiliconePalette::from_theme(theme);
+        if is_silicone {
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
             rects[2] = crate::silicone::silicone_alert_pill(
                 ui,
                 &pal,

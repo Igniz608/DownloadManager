@@ -3,24 +3,26 @@ use egui::{
     ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
 };
 use vortex_core::manager::SpeedSample;
-use vortex_core::model::ThemeConfig;
+use vortex_core::model::{ThemeConfig, UiStyle};
 
 use crate::format::format_speed;
 use crate::glass::WindowControlKind;
 use crate::theme::to_c32;
 
 /// Dynamic matte-elastomer color tokens derived from the active `ThemeConfig`.
-/// When `mint_clay` is active, preserves the exact reference styleguide palette;
+/// Preserves the exact styleguide palettes for `mint_clay` and `porcelain_mint`;
 /// for all other themes, softens colors into comfortable creamy matte tones.
 #[derive(Debug, Clone, Copy)]
 pub struct SiliconePalette {
     pub dark_mode: bool,
+    pub v2: bool,
     pub bg: Color32,
     pub bg_sidebar: Color32,
     pub surface: Color32,
     pub surface_elevated: Color32,
     pub recessed: Color32,
     pub accent: Color32,
+    pub accent_ink: Color32,
     pub success: Color32,
     pub warning: Color32,
     pub danger: Color32,
@@ -31,6 +33,10 @@ pub struct SiliconePalette {
     pub outer_shadow_mid: Color32,
     pub outer_shadow_near: Color32,
     pub focus_ring: Color32,
+    pub focus_glow: Color32,
+    pub bezel: Color32,
+    pub tab_track: Color32,
+    pub highlight_top: Color32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +52,6 @@ pub enum SiliconeIcon {
     Browser,
     Theme,
     Settings,
-    Link,
     Compress,
     Pause,
     Play,
@@ -66,6 +71,11 @@ pub enum SiliconeIcon {
     FileApp,
     FileDoc,
     Update,
+    ArrowUp,
+    ArrowDown,
+    Bug,
+    Extract,
+    Key,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +87,15 @@ pub enum SiliconeAlertKind {
 
 impl SiliconePalette {
     pub fn from_theme(theme: &ThemeConfig) -> Self {
+        Self::from_theme_and_style(theme, UiStyle::SoftSilicone)
+    }
+
+    pub fn from_theme_and_style(theme: &ThemeConfig, style: UiStyle) -> Self {
         let dark = theme.dark_mode;
+        let v2 = style == UiStyle::SoftSilicone2;
         let is_mint_clay = theme.preset_id == "mint_clay";
+        let is_porcelain_mint = theme.preset_id == "porcelain_mint";
+        let is_cappuccino_crema = theme.preset_id == "cappuccino_crema";
 
         let (
             bg,
@@ -107,6 +124,36 @@ impl SiliconePalette {
                 Color32::from_rgb(38, 35, 32),    // #262320 warm espresso charcoal
                 Color32::from_rgb(99, 94, 88),    // #635E58
                 Color32::from_rgb(114, 108, 101), // #726C65
+            )
+        } else if is_porcelain_mint {
+            (
+                Color32::from_rgb(230, 227, 220), // #E6E3DC porcelain stone canvas
+                Color32::from_rgb(221, 217, 208), // #DDD9D0 warm clay sidebar
+                Color32::from_rgb(236, 234, 228), // #ECEAE4 porcelain surface
+                Color32::from_rgb(242, 240, 234), // #F2F0EA elevated porcelain
+                Color32::from_rgb(216, 212, 204), // #D8D4CC debossed stone
+                Color32::from_rgb(180, 224, 201), // #B4E0C9 soft mint accent
+                Color32::from_rgb(175, 217, 195), // #AFD9C3 mint success
+                Color32::from_rgb(228, 208, 148), // #E4D094 cream yellow warning
+                Color32::from_rgb(223, 145, 141), // #DF918D coral danger
+                Color32::from_rgb(62, 59, 55),    // #3E3B37 warm charcoal ink
+                Color32::from_rgb(107, 104, 98),  // #6B6862 secondary ink
+                Color32::from_rgb(134, 130, 123), // #86827B muted ink
+            )
+        } else if is_cappuccino_crema {
+            (
+                Color32::from_rgb(239, 227, 208), // #EFE3D0 warm crema canvas
+                Color32::from_rgb(228, 211, 186), // #E4D3BA latte sidebar
+                Color32::from_rgb(247, 239, 226), // #F7EFE2 cappuccino foam surface
+                Color32::from_rgb(251, 245, 235), // #FBF5EB elevated crema
+                Color32::from_rgb(223, 205, 180), // #DFCDB4 recessed coffee stone
+                Color32::from_rgb(216, 168, 114), // #D8A872 caramel accent
+                Color32::from_rgb(159, 196, 162), // #9FC4A2 sage success
+                Color32::from_rgb(242, 214, 174), // #F2D6AE Pantone 12-0714 TCX Cornhusk
+                Color32::from_rgb(217, 140, 122), // #D98C7A terracotta danger
+                Color32::from_rgb(54, 38, 27),    // #36261B espresso primary ink
+                Color32::from_rgb(95, 72, 54),    // #5F4836 roasted coffee secondary ink
+                Color32::from_rgb(122, 96, 76),   // #7A604C muted cocoa ink
             )
         } else {
             let raw_bg = to_c32(theme.bg_primary);
@@ -174,29 +221,74 @@ impl SiliconePalette {
 
         let outer_shadow = if dark {
             Color32::from_rgba_unmultiplied(0, 0, 0, 38)
+        } else if is_cappuccino_crema {
+            Color32::from_rgba_unmultiplied(68, 46, 28, 16)
+        } else if v2 {
+            Color32::from_rgba_unmultiplied(58, 54, 48, 16)
         } else {
             Color32::from_rgba_unmultiplied(24, 30, 28, 13)
         };
         let outer_shadow_mid = if dark {
             Color32::from_rgba_unmultiplied(0, 0, 0, 56)
+        } else if is_cappuccino_crema {
+            Color32::from_rgba_unmultiplied(68, 46, 28, 26)
+        } else if v2 {
+            Color32::from_rgba_unmultiplied(58, 54, 48, 26)
         } else {
             Color32::from_rgba_unmultiplied(24, 30, 28, 20)
         };
         let outer_shadow_near = if dark {
             Color32::from_rgba_unmultiplied(0, 0, 0, 76)
+        } else if is_cappuccino_crema {
+            Color32::from_rgba_unmultiplied(68, 46, 28, 38)
+        } else if v2 {
+            Color32::from_rgba_unmultiplied(58, 54, 48, 38)
         } else {
             Color32::from_rgba_unmultiplied(24, 30, 28, 27)
         };
         let focus_ring = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 155);
+        let focus_glow = if is_cappuccino_crema {
+            Color32::from_rgb(242, 214, 174) // #F2D6AE
+        } else if is_porcelain_mint {
+            Color32::from_rgb(207, 253, 230) // #CFFDE6
+        } else {
+            mix(accent, Color32::WHITE, if dark { 0.28 } else { 0.48 })
+        };
+        let bezel = if is_cappuccino_crema {
+            Color32::from_rgb(214, 194, 168) // #D6C2A8
+        } else if is_porcelain_mint {
+            Color32::from_rgb(202, 199, 192) // #CAC7C0
+        } else if dark {
+            mix(bg, Color32::BLACK, 0.14)
+        } else {
+            mix(bg, surface, 0.35)
+        };
+        let tab_track = if is_cappuccino_crema {
+            Color32::from_rgb(168, 144, 120) // #A89078
+        } else if is_porcelain_mint {
+            Color32::from_rgb(158, 154, 147) // #9E9A93
+        } else if dark {
+            mix(bg, Color32::BLACK, 0.36)
+        } else {
+            mix(bg, Color32::BLACK, 0.24)
+        };
+        let highlight_top = if dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 180)
+        };
+        let accent_ink = ensure_readable_on(accent, surface, 4.8);
 
         Self {
             dark_mode: dark,
+            v2,
             bg,
             bg_sidebar,
             surface,
             surface_elevated,
             recessed,
             accent,
+            accent_ink,
             success,
             warning,
             danger,
@@ -207,6 +299,10 @@ impl SiliconePalette {
             outer_shadow_mid,
             outer_shadow_near,
             focus_ring,
+            focus_glow,
+            bezel,
+            tab_track,
+            highlight_top,
         }
     }
 
@@ -278,6 +374,28 @@ fn ensure_contrast(
     target
 }
 
+/// Blends `fg` progressively toward a readable ink (`dark_ink` or `light_ink`) until
+/// `contrast_ratio(result, bg) >= min_ratio`, preserving hue for pastel accents on light surfaces.
+pub fn ensure_readable_on(fg: Color32, bg: Color32, min_ratio: f32) -> Color32 {
+    if contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    let dark_ink = Color32::from_rgb(38, 35, 32);
+    let light_ink = Color32::from_rgb(245, 247, 250);
+    let target = if contrast_ratio(dark_ink, bg) >= contrast_ratio(light_ink, bg) {
+        dark_ink
+    } else {
+        light_ink
+    };
+    for step in 1..=10 {
+        let candidate = mix(fg, target, step as f32 / 10.0);
+        if contrast_ratio(candidate, bg) >= min_ratio {
+            return candidate;
+        }
+    }
+    target
+}
+
 #[inline]
 fn shrink_corner_radius(cr: CornerRadius, delta: u8) -> CornerRadius {
     CornerRadius {
@@ -316,6 +434,29 @@ pub fn paint_silicone_piece_ex(
     enabled: bool,
 ) {
     if !enabled {
+        if pal.v2 {
+            painter.add(
+                Shadow {
+                    offset: [-2, 4],
+                    blur: 8,
+                    spread: 0,
+                    color: pal.outer_shadow,
+                }
+                .as_shape(rect, cr),
+            );
+            let rim_dark = mix(
+                pal.bezel,
+                Color32::BLACK,
+                if pal.dark_mode { 0.24 } else { 0.10 },
+            );
+            painter.rect_filled(rect, cr, rim_dark);
+            let top_face = Rect::from_min_max(
+                rect.min,
+                Pos2::new(rect.max.x, (rect.max.y - 2.0).max(rect.min.y + 4.0)),
+            );
+            painter.rect_filled(top_face, cr, pal.bezel);
+            return;
+        }
         painter.add(
             Shadow {
                 offset: [0, 2],
@@ -347,6 +488,133 @@ pub fn paint_silicone_piece_ex(
         0.0
     };
     let draw_rect = rect.translate(Vec2::new(0.0, y_shift));
+
+    if pal.v2 {
+        if !pressed {
+            let (near_off, near_blur, mid_off, mid_blur, far_off, far_blur) = if hovered {
+                ([-1, 3], 4, [-3, 6], 10, [-6, 10], 16)
+            } else {
+                ([-1, 2], 3, [-3, 5], 8, [-5, 8], 14)
+            };
+            painter.add(
+                Shadow {
+                    offset: far_off,
+                    blur: far_blur,
+                    spread: 0,
+                    color: pal.outer_shadow,
+                }
+                .as_shape(draw_rect, cr),
+            );
+            painter.add(
+                Shadow {
+                    offset: mid_off,
+                    blur: mid_blur,
+                    spread: 0,
+                    color: pal.outer_shadow_mid,
+                }
+                .as_shape(draw_rect, cr),
+            );
+            painter.add(
+                Shadow {
+                    offset: near_off,
+                    blur: near_blur,
+                    spread: 0,
+                    color: pal.outer_shadow_near,
+                }
+                .as_shape(draw_rect, cr),
+            );
+
+            if hovered {
+                let hover_glow = Color32::from_rgba_unmultiplied(
+                    pal.focus_glow.r(),
+                    pal.focus_glow.g(),
+                    pal.focus_glow.b(),
+                    135,
+                );
+                painter.add(
+                    Shadow {
+                        offset: [0, 0],
+                        blur: 8,
+                        spread: 1,
+                        color: hover_glow,
+                    }
+                    .as_shape(draw_rect, cr),
+                );
+                painter.rect_stroke(
+                    draw_rect,
+                    cr,
+                    Stroke::new(1.2, hover_glow),
+                    StrokeKind::Outside,
+                );
+            }
+
+            // 3D physical extrusion: bottom-left darker wall + offset top face + top-right highlight
+            let rim_dark = mix(
+                base_fill,
+                Color32::BLACK,
+                if pal.dark_mode { 0.30 } else { 0.14 },
+            );
+            painter.rect_filled(draw_rect, cr, rim_dark);
+
+            let fill = if hovered {
+                mix(base_fill, Color32::WHITE, if pal.dark_mode { 0.05 } else { 0.07 })
+            } else {
+                base_fill
+            };
+            let face_rect = Rect::from_min_max(
+                Pos2::new(
+                    (draw_rect.min.x + 1.2).min(draw_rect.max.x - 4.0),
+                    draw_rect.min.y,
+                ),
+                Pos2::new(
+                    draw_rect.max.x,
+                    (draw_rect.max.y - 2.8).max(draw_rect.min.y + 4.0),
+                ),
+            );
+            painter.rect_filled(face_rect, cr, fill);
+            painter.rect_stroke(
+                face_rect.shrink(0.5),
+                cr,
+                Stroke::new(1.0, pal.highlight_top),
+                StrokeKind::Inside,
+            );
+        } else {
+            let top_shade = mix(
+                base_fill,
+                Color32::BLACK,
+                if pal.dark_mode { 0.30 } else { 0.15 },
+            );
+            painter.rect_filled(draw_rect, cr, top_shade);
+            let fill = mix(base_fill, Color32::BLACK, if pal.dark_mode { 0.08 } else { 0.05 });
+            let face_rect = Rect::from_min_max(
+                Pos2::new(draw_rect.min.x, (draw_rect.min.y + 2.0).min(draw_rect.max.y)),
+                Pos2::new(
+                    (draw_rect.max.x - 1.0).max(draw_rect.min.x + 2.0),
+                    draw_rect.max.y,
+                ),
+            );
+            painter.rect_filled(face_rect, cr, fill);
+        }
+
+        if focused {
+            painter.add(
+                Shadow {
+                    offset: [0, 0],
+                    blur: 7,
+                    spread: 1,
+                    color: pal.focus_glow,
+                }
+                .as_shape(draw_rect, cr),
+            );
+            painter.rect_stroke(
+                draw_rect.expand(1.0),
+                cr,
+                Stroke::new(2.0, pal.focus_glow),
+                StrokeKind::Outside,
+            );
+        }
+        return;
+    }
 
     if !pressed {
         // 3 ultra-soft, low-opacity diffused outer drop shadows
@@ -492,33 +760,99 @@ pub fn paint_silicone_cavity(
 }
 
 pub fn silicone_card_frame(theme: &ThemeConfig, margin: Margin) -> Frame {
-    let pal = SiliconePalette::from_theme(theme);
-    Frame::new()
-        .fill(pal.surface)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(18))
-        .shadow(Shadow {
-            offset: [1, 6],
-            blur: 16,
-            spread: 0,
-            color: pal.outer_shadow_mid,
-        })
-        .inner_margin(margin)
+    silicone_card_frame_for_style(theme, UiStyle::SoftSilicone, margin)
+}
+
+pub fn silicone_card_frame_for_style(
+    theme: &ThemeConfig,
+    style: UiStyle,
+    margin: Margin,
+) -> Frame {
+    let pal = SiliconePalette::from_theme_and_style(theme, style);
+    if pal.v2 {
+        Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0, pal.highlight_top))
+            .corner_radius(CornerRadius::same(18))
+            .shadow(Shadow {
+                offset: [-4, 8],
+                blur: 18,
+                spread: 0,
+                color: pal.outer_shadow_mid,
+            })
+            .inner_margin(margin)
+    } else {
+        Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(18))
+            .shadow(Shadow {
+                offset: [1, 6],
+                blur: 16,
+                spread: 0,
+                color: pal.outer_shadow_mid,
+            })
+            .inner_margin(margin)
+    }
 }
 
 pub fn silicone_panel_frame(theme: &ThemeConfig, margin: Margin) -> Frame {
-    let pal = SiliconePalette::from_theme(theme);
-    Frame::new()
-        .fill(pal.surface_elevated)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(16))
-        .shadow(Shadow {
-            offset: [2, 8],
-            blur: 22,
-            spread: 0,
-            color: pal.outer_shadow_mid,
-        })
-        .inner_margin(margin)
+    silicone_panel_frame_for_style(theme, UiStyle::SoftSilicone, margin)
+}
+
+pub fn silicone_panel_frame_for_style(
+    theme: &ThemeConfig,
+    style: UiStyle,
+    margin: Margin,
+) -> Frame {
+    let pal = SiliconePalette::from_theme_and_style(theme, style);
+    if pal.v2 {
+        Frame::new()
+            .fill(pal.surface_elevated)
+            .stroke(Stroke::new(1.0, pal.highlight_top))
+            .corner_radius(CornerRadius::same(16))
+            .shadow(Shadow {
+                offset: [-5, 10],
+                blur: 22,
+                spread: 0,
+                color: pal.outer_shadow_mid,
+            })
+            .inner_margin(margin)
+    } else {
+        Frame::new()
+            .fill(pal.surface_elevated)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(16))
+            .shadow(Shadow {
+                offset: [2, 8],
+                blur: 22,
+                spread: 0,
+                color: pal.outer_shadow_mid,
+            })
+            .inner_margin(margin)
+    }
+}
+
+pub fn silicone_tabs_tray_frame(pal: &SiliconePalette) -> Frame {
+    if pal.v2 {
+        Frame::new()
+            .fill(pal.tab_track)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(16))
+            .shadow(Shadow {
+                offset: [-3, 5],
+                blur: 10,
+                spread: 0,
+                color: pal.outer_shadow_mid,
+            })
+            .inner_margin(Margin::symmetric(5, 3))
+    } else {
+        Frame::new()
+            .fill(pal.recessed)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::symmetric(5, 3))
+    }
 }
 
 pub fn silicone_selected_card_fill(theme: &ThemeConfig) -> Color32 {
@@ -638,26 +972,31 @@ pub fn silicone_icon_button(
     tint_bg: Option<Color32>,
     tooltip: &str,
 ) -> Response {
+    let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let pressed = response.is_pointer_button_down_on();
-        let focused = response.has_focus();
+        let hovered = enabled && response.hovered();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let focused = enabled && response.has_focus();
         let cr = CornerRadius::same((size * 0.5).round() as u8);
-        let fill = if let Some(bg) = tint_bg {
+        let fill = if !enabled {
+            pal.recessed
+        } else if let Some(bg) = tint_bg {
             bg
         } else if active {
             pal.accent
         } else {
             pal.surface
         };
-        let ink = if active || tint_bg.is_some() {
+        let ink = if !enabled {
+            pal.text_muted
+        } else if active || tint_bg.is_some() {
             pal.contrast_ink(fill)
         } else {
             pal.text_primary
         };
 
-        paint_silicone_piece(ui.painter(), rect, cr, fill, pal, hovered, pressed, focused);
+        paint_silicone_piece_ex(ui.painter(), rect, cr, fill, pal, hovered, pressed, focused, enabled);
         let y_shift = if pressed {
             1.5
         } else if hovered {
@@ -673,7 +1012,11 @@ pub fn silicone_icon_button(
             ink,
         );
     }
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     if tooltip.is_empty() {
         response
     } else {
@@ -721,18 +1064,31 @@ pub fn silicone_segmented_tab(
             );
         } else {
             if hovered {
-                ui.painter().rect_filled(
-                    rect.shrink(1.5),
-                    cr,
-                    mix(pal.recessed, pal.surface, 0.55),
-                );
+                let hover_fill = if pal.v2 {
+                    mix(pal.tab_track, pal.surface, 0.25)
+                } else {
+                    mix(pal.recessed, pal.surface, 0.55)
+                };
+                ui.painter().rect_filled(rect.shrink(1.5), cr, hover_fill);
             }
+            let text_color = if pal.v2 {
+                let base_ink = pal.contrast_ink(pal.tab_track);
+                if hovered {
+                    base_ink
+                } else {
+                    mix(base_ink, pal.tab_track, 0.10)
+                }
+            } else if hovered {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            };
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 label,
                 font,
-                if hovered { pal.text_primary } else { pal.text_secondary },
+                text_color,
             );
         }
     }
@@ -888,10 +1244,10 @@ pub fn silicone_slider<Num: egui::emath::Numeric>(
         )
     };
 
-    let rail_w = 156.0;
     let knob_d = 20.0;
     let pill_w = (val_galley.size().x + 14.0).max(38.0);
     let label_w = label_galley.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+    let rail_w = (ui.available_width() - pill_w - label_w - 24.0).clamp(64.0, 180.0);
     let total_w = rail_w + 8.0 + pill_w + label_w;
 
     let (full_rect, mut response) =
@@ -995,10 +1351,11 @@ pub fn silicone_text_input(
     password: bool,
     show_search_icon: bool,
 ) -> Response {
+    let avail = ui.available_width().max(80.0);
     let target_w = if width.is_finite() {
-        width
+        width.min(avail)
     } else {
-        ui.available_width().max(120.0)
+        avail
     };
     let h = 32.0;
     let edit_id = ui.make_persistent_id(id_salt);
@@ -1006,29 +1363,96 @@ pub fn silicone_text_input(
     let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(target_w, h), Sense::hover());
 
     if ui.is_rect_visible(outer_rect) {
-        paint_silicone_cavity(
-            ui.painter(),
-            outer_rect,
-            CornerRadius::same(16),
-            pal,
-            Some(mix(pal.recessed, pal.surface, 0.35)),
-            was_focused,
-        );
-        if show_search_icon {
-            paint_icon(
-                ui.painter(),
-                Pos2::new(outer_rect.min.x + 16.0, outer_rect.center().y),
-                13.0,
-                SiliconeIcon::Search,
-                pal.text_muted,
+        if pal.v2 {
+            ui.painter().add(
+                Shadow {
+                    offset: [-3, 5],
+                    blur: 10,
+                    spread: 0,
+                    color: pal.outer_shadow_mid,
+                }
+                .as_shape(outer_rect, CornerRadius::same(16)),
             );
+            ui.painter()
+                .rect_filled(outer_rect, CornerRadius::same(16), pal.bezel);
+            ui.painter().rect_stroke(
+                outer_rect.shrink(0.5),
+                CornerRadius::same(16),
+                Stroke::new(1.0, pal.highlight_top),
+                StrokeKind::Inside,
+            );
+
+            let well_rect = outer_rect.shrink(3.5);
+            let well_cr = CornerRadius::same(13);
+            let inner_shade = mix(
+                pal.bezel,
+                Color32::BLACK,
+                if pal.dark_mode { 0.28 } else { 0.14 },
+            );
+            ui.painter().rect_filled(well_rect, well_cr, inner_shade);
+            let well_face = Rect::from_min_max(
+                Pos2::new(well_rect.min.x, (well_rect.min.y + 1.5).min(well_rect.max.y)),
+                Pos2::new(
+                    (well_rect.max.x - 1.0).max(well_rect.min.x + 4.0),
+                    well_rect.max.y,
+                ),
+            );
+            ui.painter()
+                .rect_filled(well_face, well_cr, mix(pal.surface, pal.bg, 0.25));
+
+            let glow_alpha = if was_focused { 210 } else { 110 };
+            let glow_col = Color32::from_rgba_unmultiplied(
+                pal.focus_glow.r(),
+                pal.focus_glow.g(),
+                pal.focus_glow.b(),
+                glow_alpha,
+            );
+            ui.painter().rect_stroke(
+                well_rect,
+                well_cr,
+                Stroke::new(1.5, glow_col),
+                StrokeKind::Inside,
+            );
+
+            if show_search_icon {
+                paint_icon(
+                    ui.painter(),
+                    Pos2::new(outer_rect.max.x - 16.0, outer_rect.center().y),
+                    13.0,
+                    SiliconeIcon::Search,
+                    pal.text_muted,
+                );
+            }
+        } else {
+            paint_silicone_cavity(
+                ui.painter(),
+                outer_rect,
+                CornerRadius::same(16),
+                pal,
+                Some(mix(pal.recessed, pal.surface, 0.35)),
+                was_focused,
+            );
+            if show_search_icon {
+                paint_icon(
+                    ui.painter(),
+                    Pos2::new(outer_rect.min.x + 16.0, outer_rect.center().y),
+                    13.0,
+                    SiliconeIcon::Search,
+                    pal.text_muted,
+                );
+            }
         }
     }
 
-    let left_pad = if show_search_icon { 32.0 } else { 14.0 };
+    let (left_pad, right_pad) = if pal.v2 {
+        (16.0, if show_search_icon { 34.0 } else { 16.0 })
+    } else {
+        (if show_search_icon { 32.0 } else { 14.0 }, 14.0)
+    };
+    let right_limit = (outer_rect.max.x - right_pad).max(outer_rect.min.x + left_pad + 20.0);
     let inner_rect = Rect::from_min_max(
         Pos2::new(outer_rect.min.x + left_pad, outer_rect.min.y + 1.0),
-        Pos2::new(outer_rect.max.x - 14.0, outer_rect.max.y),
+        Pos2::new(right_limit, outer_rect.max.y),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -1060,10 +1484,11 @@ pub fn silicone_text_input_multiline(
     width: f32,
     monospace: bool,
 ) -> Response {
+    let avail = ui.available_width().max(80.0);
     let target_w = if width.is_finite() {
-        width
+        width.min(avail)
     } else {
-        ui.available_width().max(160.0)
+        avail
     };
     let h = (rows as f32 * 18.0 + 18.0).max(52.0);
     let edit_id = ui.make_persistent_id(id_salt);
@@ -1081,7 +1506,13 @@ pub fn silicone_text_input_multiline(
         );
     }
 
-    let inner_rect = outer_rect.shrink2(Vec2::new(14.0, 10.0));
+    let left_pad = 14.0;
+    let right_pad = 14.0;
+    let right_limit = (outer_rect.max.x - right_pad).max(outer_rect.min.x + left_pad + 20.0);
+    let inner_rect = Rect::from_min_max(
+        Pos2::new(outer_rect.min.x + left_pad, outer_rect.min.y + 10.0),
+        Pos2::new(right_limit, outer_rect.max.y - 10.0),
+    );
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
     child.visuals_mut().override_text_color = Some(pal.text_primary);
     let mut te = egui::TextEdit::multiline(text)
@@ -1106,12 +1537,14 @@ pub fn silicone_dropdown<R>(
     width: f32,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    let pal = SiliconePalette::from_theme(theme);
+    let ui_style = crate::glass::active_ui_style(ui.ctx());
+    let pal = SiliconePalette::from_theme_and_style(theme, ui_style);
     let font = FontId::proportional(12.5);
     let galley = ui
         .painter()
         .layout_no_wrap(selected_text.to_owned(), font.clone(), pal.text_primary);
-    let desired_w = (galley.size().x + 40.0).max(width).max(100.0);
+    let avail = ui.available_width().max(84.0);
+    let desired_w = (galley.size().x + 40.0).max(width).max(96.0).min(avail);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(desired_w, 32.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
@@ -1137,7 +1570,11 @@ pub fn silicone_dropdown<R>(
             0.0
         };
         let cy = rect.center().y + y_shift - 1.0;
-        ui.painter().text(
+        let text_clip = Rect::from_min_max(
+            Pos2::new(rect.min.x + 10.0, rect.min.y),
+            Pos2::new((rect.max.x - 24.0).max(rect.min.x + 18.0), rect.max.y),
+        );
+        ui.painter().with_clip_rect(text_clip).text(
             Pos2::new(rect.min.x + 12.0, cy),
             Align2::LEFT_CENTER,
             selected_text,
@@ -1156,7 +1593,11 @@ pub fn silicone_dropdown<R>(
     let popup_id = ui.make_persistent_id(id_salt).with("silicone_popup");
     egui::Popup::menu(&resp)
         .id(popup_id)
-        .frame(silicone_panel_frame(theme, Margin::same(8)))
+        .frame(silicone_panel_frame_for_style(
+            theme,
+            ui_style,
+            Margin::same(8),
+        ))
         .gap(6.0)
         .width(desired_w.max(176.0))
         .show(|ui| {
@@ -1261,21 +1702,25 @@ pub fn silicone_alert_pill(
         let stroke = Stroke::new(1.5, ink);
         match kind {
             SiliconeAlertKind::Success => {
-                ui.painter().circle_stroke(ic_pos, 6.5, stroke);
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(ic_pos.x - 2.8, ic_pos.y + 0.2),
-                        Pos2::new(ic_pos.x - 0.6, ic_pos.y + 2.4),
-                    ],
-                    stroke,
-                );
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(ic_pos.x - 0.6, ic_pos.y + 2.4),
-                        Pos2::new(ic_pos.x + 3.2, ic_pos.y - 2.2),
-                    ],
-                    stroke,
-                );
+                if pal.v2 {
+                    paint_icon(ui.painter(), ic_pos, 13.0, SiliconeIcon::Completed, ink);
+                } else {
+                    ui.painter().circle_stroke(ic_pos, 6.5, stroke);
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(ic_pos.x - 2.8, ic_pos.y + 0.2),
+                            Pos2::new(ic_pos.x - 0.6, ic_pos.y + 2.4),
+                        ],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(ic_pos.x - 0.6, ic_pos.y + 2.4),
+                            Pos2::new(ic_pos.x + 3.2, ic_pos.y - 2.2),
+                        ],
+                        stroke,
+                    );
+                }
             }
             SiliconeAlertKind::Warning => {
                 let tri = vec![
@@ -1396,22 +1841,34 @@ pub fn silicone_window_control_btn(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Renders an 8px debossed silicone progress track with a creamy filled capsule.
-pub fn silicone_progress_bar(
+/// Renders an 8px debossed silicone progress track with a creamy filled capsule
+/// using an explicit track width.
+pub fn silicone_progress_bar_width(
     ui: &mut Ui,
     pal: &SiliconePalette,
     fraction: f32,
     fill_color: Color32,
+    width: f32,
     height: f32,
 ) {
     let frac = fraction.clamp(0.0, 1.0);
-    let w = ui.available_width().max(60.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(24.0), height), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
 
     let cr = CornerRadius::same((height * 0.5).ceil() as u8);
+    if pal.v2 {
+        ui.painter().add(
+            Shadow {
+                offset: [-1, 2],
+                blur: 4,
+                spread: 0,
+                color: pal.outer_shadow,
+            }
+            .as_shape(rect, cr),
+        );
+    }
     paint_silicone_cavity(ui.painter(), rect, cr, pal, None, false);
 
     if frac > 0.005 {
@@ -1420,9 +1877,33 @@ pub fn silicone_progress_bar(
         let fill_rect =
             Rect::from_min_size(inner.min, Vec2::new(fill_w.min(inner.width()), inner.height()));
         let fill_cr = shrink_corner_radius(cr, 1);
-        let creamy = mix(fill_color, pal.surface_elevated, 0.08);
-        ui.painter().rect_filled(fill_rect, fill_cr, creamy);
+        let fill = if pal.dark_mode {
+            mix(fill_color, pal.surface_elevated, 0.08)
+        } else {
+            mix(fill_color, pal.text_primary, 0.22)
+        };
+        ui.painter().rect_filled(fill_rect, fill_cr, fill);
+        if pal.v2 && fill_rect.height() >= 3.0 && fill_rect.width() >= 3.0 {
+            ui.painter().rect_stroke(
+                fill_rect.shrink(0.5),
+                fill_cr,
+                Stroke::new(0.8, pal.highlight_top),
+                StrokeKind::Inside,
+            );
+        }
     }
+}
+
+/// Renders an 8px debossed silicone progress track with a creamy filled capsule.
+pub fn silicone_progress_bar(
+    ui: &mut Ui,
+    pal: &SiliconePalette,
+    fraction: f32,
+    fill_color: Color32,
+    height: f32,
+) {
+    let w = ui.available_width().max(60.0);
+    silicone_progress_bar_width(ui, pal, fraction, fill_color, w, height);
 }
 
 /// Compact single-line traffic indicator (mini sparkline + DL + UL) inside a silicone pill.
@@ -1443,8 +1924,16 @@ pub fn silicone_mini_traffic_pill(
         .painter()
         .layout_no_wrap(ul_txt.clone(), font.clone(), pal.text_secondary);
 
+    let slot_ref_w = ui
+        .painter()
+        .layout_no_wrap("999.9 MB/s".to_owned(), font.clone(), pal.text_primary)
+        .size()
+        .x;
+    let dl_w = dl_galley.size().x.max(slot_ref_w);
+    let ul_w = ul_galley.size().x.max(slot_ref_w);
+
     let spark_w = 46.0;
-    let total_w = 14.0 + spark_w + 14.0 + dl_galley.size().x + 14.0 + ul_galley.size().x + 14.0;
+    let total_w = 10.0 + spark_w + 10.0 + 12.0 + dl_w + 10.0 + 12.0 + ul_w + 12.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(total_w, 32.0), Sense::hover());
 
     if ui.is_rect_visible(rect) {
@@ -1509,7 +1998,7 @@ pub fn silicone_mini_traffic_pill(
         x += 12.0;
         ui.painter()
             .text(Pos2::new(x, cy), Align2::LEFT_CENTER, dl_txt, font.clone(), pal.text_primary);
-        x += dl_galley.size().x + 10.0;
+        x += dl_w + 10.0;
 
         paint_icon(
             ui.painter(),
@@ -1525,299 +2014,138 @@ pub fn silicone_mini_traffic_pill(
     response.on_hover_text("Tráfego em tempo real (Download / Upload)");
 }
 
-/// Draws clean vector icons with rounded caps using `egui::Painter`.
-pub fn paint_icon(painter: &Painter, c: Pos2, size: f32, icon: SiliconeIcon, color: Color32) {
-    let r = size * 0.5;
-    let s = Stroke::new((size * 0.13).clamp(1.3, 2.0), color);
-    let thin = Stroke::new((size * 0.11).clamp(1.1, 1.6), color);
+/// Registers the embedded Lucide icon font in `egui::FontFamily::Proportional`.
+pub fn register_icon_font(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "lucide".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/lucide.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("lucide".to_owned());
+    ctx.set_fonts(fonts);
+}
 
+const fn lucide_glyph(icon: SiliconeIcon) -> &'static str {
     match icon {
-        SiliconeIcon::All => {
-            let box_s = r * 0.72;
-            let gap = r * 0.18;
-            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let p = Pos2::new(c.x + dx * (box_s * 0.5 + gap), c.y + dy * (box_s * 0.5 + gap));
-                painter.rect_stroke(
-                    Rect::from_center_size(p, Vec2::splat(box_s)),
-                    CornerRadius::same(2),
-                    thin,
-                    StrokeKind::Middle,
-                );
-            }
-        }
-        SiliconeIcon::Active | SiliconeIcon::DownloadArrow => {
-            painter.line_segment([Pos2::new(c.x, c.y - r * 0.8), Pos2::new(c.x, c.y + r * 0.55)], s);
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.45, c.y + r * 0.1), Pos2::new(c.x, c.y + r * 0.6)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.45, c.y + r * 0.1), Pos2::new(c.x, c.y + r * 0.6)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.65, c.y + r * 0.85), Pos2::new(c.x + r * 0.65, c.y + r * 0.85)],
-                thin,
-            );
-        }
-        SiliconeIcon::UploadArrow => {
-            painter.line_segment([Pos2::new(c.x, c.y + r * 0.75), Pos2::new(c.x, c.y - r * 0.6)], s);
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.45, c.y - r * 0.15), Pos2::new(c.x, c.y - r * 0.65)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.45, c.y - r * 0.15), Pos2::new(c.x, c.y - r * 0.65)],
-                s,
-            );
-        }
-        SiliconeIcon::Completed => {
-            painter.circle_stroke(c, r * 0.82, thin);
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.38, c.y + r * 0.04), Pos2::new(c.x - r * 0.1, c.y + r * 0.34)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.1, c.y + r * 0.34), Pos2::new(c.x + r * 0.42, c.y - r * 0.28)],
-                s,
-            );
-        }
-        SiliconeIcon::MultiPart => {
-            for dy in [-0.48, 0.0, 0.48] {
-                painter.line_segment(
-                    [Pos2::new(c.x - r * 0.65, c.y + r * dy), Pos2::new(c.x + r * 0.65, c.y + r * dy)],
-                    s,
-                );
-            }
-        }
-        SiliconeIcon::Media | SiliconeIcon::FileVideo => {
-            painter.rect_stroke(
-                Rect::from_center_size(c, Vec2::new(size * 0.86, size * 0.68)),
-                CornerRadius::same(3),
-                thin,
-                StrokeKind::Middle,
-            );
-            let tri = vec![
-                Pos2::new(c.x - r * 0.2, c.y - r * 0.28),
-                Pos2::new(c.x + r * 0.34, c.y),
-                Pos2::new(c.x - r * 0.2, c.y + r * 0.28),
-            ];
-            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
-        }
-        SiliconeIcon::Torrent => {
-            painter.circle_stroke(c, r * 0.8, thin);
-            painter.circle_filled(Pos2::new(c.x, c.y - r * 0.28), r * 0.2, color);
-            painter.circle_filled(Pos2::new(c.x - r * 0.28, c.y + r * 0.25), r * 0.2, color);
-            painter.circle_filled(Pos2::new(c.x + r * 0.28, c.y + r * 0.25), r * 0.2, color);
-        }
-        SiliconeIcon::Grabber | SiliconeIcon::Link => {
-            painter.rect_stroke(
-                Rect::from_center_size(Pos2::new(c.x - r * 0.25, c.y), Vec2::new(r * 0.85, r * 0.6)),
-                CornerRadius::same(3),
-                thin,
-                StrokeKind::Middle,
-            );
-            painter.rect_stroke(
-                Rect::from_center_size(Pos2::new(c.x + r * 0.25, c.y), Vec2::new(r * 0.85, r * 0.6)),
-                CornerRadius::same(3),
-                thin,
-                StrokeKind::Middle,
-            );
-        }
-        SiliconeIcon::Plugins => {
-            painter.rect_stroke(
-                Rect::from_center_size(Pos2::new(c.x, c.y + r * 0.12), Vec2::new(r * 1.1, r * 0.9)),
-                CornerRadius::same(3),
-                thin,
-                StrokeKind::Middle,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.28, c.y - r * 0.35), Pos2::new(c.x - r * 0.28, c.y - r * 0.78)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.28, c.y - r * 0.35), Pos2::new(c.x + r * 0.28, c.y - r * 0.78)],
-                s,
-            );
-        }
-        SiliconeIcon::Browser => {
-            painter.circle_stroke(c, r * 0.82, thin);
-            painter.line_segment([Pos2::new(c.x - r * 0.8, c.y), Pos2::new(c.x + r * 0.8, c.y)], thin);
-            painter.line_segment([Pos2::new(c.x, c.y - r * 0.8), Pos2::new(c.x, c.y + r * 0.8)], thin);
-        }
-        SiliconeIcon::Theme => {
-            painter.circle_stroke(c, r * 0.82, thin);
-            painter.circle_filled(Pos2::new(c.x - r * 0.3, c.y - r * 0.2), r * 0.16, color);
-            painter.circle_filled(Pos2::new(c.x + r * 0.25, c.y - r * 0.25), r * 0.16, color);
-            painter.circle_filled(Pos2::new(c.x + r * 0.28, c.y + r * 0.25), r * 0.16, color);
-        }
-        SiliconeIcon::Settings => {
-            painter.circle_stroke(c, r * 0.42, s);
-            for i in 0..6 {
-                let a = (i as f32) * std::f32::consts::TAU / 6.0;
-                let p1 = Pos2::new(c.x + a.cos() * r * 0.56, c.y + a.sin() * r * 0.56);
-                let p2 = Pos2::new(c.x + a.cos() * r * 0.85, c.y + a.sin() * r * 0.85);
-                painter.line_segment([p1, p2], s);
-            }
-        }
-        SiliconeIcon::Compress | SiliconeIcon::FileArchive => {
-            painter.rect_stroke(
-                Rect::from_center_size(c, Vec2::new(size * 0.78, size * 0.82)),
-                CornerRadius::same(3),
-                thin,
-                StrokeKind::Middle,
-            );
-            painter.line_segment([Pos2::new(c.x, c.y - r * 0.6), Pos2::new(c.x, c.y + r * 0.6)], thin);
-        }
-        SiliconeIcon::Pause => {
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.32, c.y - r * 0.55), Pos2::new(c.x - r * 0.32, c.y + r * 0.55)],
-                Stroke::new((size * 0.18).clamp(1.8, 2.6), color),
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.32, c.y - r * 0.55), Pos2::new(c.x + r * 0.32, c.y + r * 0.55)],
-                Stroke::new((size * 0.18).clamp(1.8, 2.6), color),
-            );
-        }
-        SiliconeIcon::Play => {
-            let tri = vec![
-                Pos2::new(c.x - r * 0.35, c.y - r * 0.52),
-                Pos2::new(c.x + r * 0.55, c.y),
-                Pos2::new(c.x - r * 0.35, c.y + r * 0.52),
-            ];
-            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
-        }
-        SiliconeIcon::Folder => {
-            painter.rect_stroke(
-                Rect::from_center_size(Pos2::new(c.x, c.y + r * 0.1), Vec2::new(size * 0.84, size * 0.62)),
-                CornerRadius::same(2),
-                thin,
-                StrokeKind::Middle,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.76, c.y - r * 0.36), Pos2::new(c.x - r * 0.12, c.y - r * 0.36)],
-                s,
-            );
-        }
-        SiliconeIcon::Open => {
-            painter.rect_stroke(
-                Rect::from_center_size(Pos2::new(c.x - r * 0.08, c.y + r * 0.08), Vec2::splat(size * 0.66)),
-                CornerRadius::same(2),
-                thin,
-                StrokeKind::Middle,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.1, c.y + r * 0.1), Pos2::new(c.x + r * 0.68, c.y - r * 0.68)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.18, c.y - r * 0.68), Pos2::new(c.x + r * 0.68, c.y - r * 0.68)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.68, c.y - r * 0.68), Pos2::new(c.x + r * 0.68, c.y - r * 0.18)],
-                s,
-            );
-        }
-        SiliconeIcon::Remove => {
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.52, c.y - r * 0.52), Pos2::new(c.x + r * 0.52, c.y + r * 0.52)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.52, c.y - r * 0.52), Pos2::new(c.x - r * 0.52, c.y + r * 0.52)],
-                s,
-            );
-        }
-        SiliconeIcon::Trash => {
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.65, c.y - r * 0.4), Pos2::new(c.x + r * 0.65, c.y - r * 0.4)],
-                s,
-            );
-            painter.rect_stroke(
-                Rect::from_center_size(Pos2::new(c.x, c.y + r * 0.18), Vec2::new(size * 0.56, size * 0.56)),
-                CornerRadius::same(2),
-                thin,
-                StrokeKind::Middle,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.22, c.y - r * 0.66), Pos2::new(c.x + r * 0.22, c.y - r * 0.66)],
-                thin,
-            );
-        }
-        SiliconeIcon::Search => {
-            let lens = Pos2::new(c.x - r * 0.14, c.y - r * 0.14);
-            painter.circle_stroke(lens, r * 0.5, thin);
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.22, c.y + r * 0.22), Pos2::new(c.x + r * 0.68, c.y + r * 0.68)],
-                s,
-            );
-        }
-        SiliconeIcon::CollapseLeft => {
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.3, c.y - r * 0.5), Pos2::new(c.x - r * 0.3, c.y)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.3, c.y), Pos2::new(c.x + r * 0.3, c.y + r * 0.5)],
-                s,
-            );
-        }
-        SiliconeIcon::ExpandRight => {
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.3, c.y - r * 0.5), Pos2::new(c.x + r * 0.3, c.y)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.3, c.y), Pos2::new(c.x - r * 0.3, c.y + r * 0.5)],
-                s,
-            );
-        }
-        SiliconeIcon::FileGeneric | SiliconeIcon::FileDoc | SiliconeIcon::FileApp => {
-            painter.rect_stroke(
-                Rect::from_center_size(c, Vec2::new(size * 0.66, size * 0.84)),
-                CornerRadius::same(2),
-                thin,
-                StrokeKind::Middle,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.3, c.y - r * 0.15), Pos2::new(c.x + r * 0.3, c.y - r * 0.15)],
-                thin,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.3, c.y + r * 0.22), Pos2::new(c.x + r * 0.3, c.y + r * 0.22)],
-                thin,
-            );
-        }
-        SiliconeIcon::FileAudio => {
-            painter.circle_filled(Pos2::new(c.x - r * 0.26, c.y + r * 0.38), r * 0.22, color);
-            painter.circle_filled(Pos2::new(c.x + r * 0.34, c.y + r * 0.25), r * 0.22, color);
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.08, c.y + r * 0.38), Pos2::new(c.x - r * 0.08, c.y - r * 0.46)],
-                thin,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.52, c.y + r * 0.25), Pos2::new(c.x + r * 0.52, c.y - r * 0.58)],
-                thin,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.08, c.y - r * 0.46), Pos2::new(c.x + r * 0.52, c.y - r * 0.58)],
-                s,
-            );
-        }
-        SiliconeIcon::Update => {
-            painter.circle_stroke(c, r * 0.72, thin);
-            painter.line_segment([Pos2::new(c.x, c.y - r * 0.35), Pos2::new(c.x, c.y + r * 0.35)], s);
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.28, c.y - r * 0.08), Pos2::new(c.x, c.y - r * 0.38)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + r * 0.28, c.y - r * 0.08), Pos2::new(c.x, c.y - r * 0.38)],
-                s,
-            );
-        }
+        SiliconeIcon::All => "\u{E0FF}",           // layout-grid
+        SiliconeIcon::Active | SiliconeIcon::DownloadArrow => "\u{E0B2}", // download
+        SiliconeIcon::Completed => "\u{E226}",     // circle-check
+        SiliconeIcon::MultiPart => "\u{E529}",     // layers
+        SiliconeIcon::Media => "\u{E29B}",         // clapperboard
+        SiliconeIcon::Torrent => "\u{E2B5}",       // magnet
+        SiliconeIcon::Grabber => "\u{E102}",       // link
+        SiliconeIcon::Plugins => "\u{E37F}",       // plug
+        SiliconeIcon::Browser => "\u{E0E8}",       // globe
+        SiliconeIcon::Theme => "\u{E1DD}",         // palette
+        SiliconeIcon::Settings => "\u{E154}",      // settings
+        SiliconeIcon::Compress => "\u{E220}",      // shrink
+        SiliconeIcon::Pause => "\u{E12E}",         // pause
+        SiliconeIcon::Play => "\u{E13C}",          // play
+        SiliconeIcon::Folder => "\u{E247}",        // folder-open
+        SiliconeIcon::Open => "\u{E0B9}",          // external-link
+        SiliconeIcon::Remove => "\u{E1B2}",        // x
+        SiliconeIcon::Trash => "\u{E18E}",         // trash-2
+        SiliconeIcon::Search => "\u{E151}",        // search
+        SiliconeIcon::UploadArrow => "\u{E04A}",   // arrow-up
+        SiliconeIcon::CollapseLeft => "\u{E06E}",  // chevron-left
+        SiliconeIcon::ExpandRight => "\u{E06F}",   // chevron-right
+        SiliconeIcon::FileGeneric => "\u{E0C0}",   // file
+        SiliconeIcon::FileVideo => "\u{E321}",     // file-video
+        SiliconeIcon::FileAudio => "\u{E31A}",     // file-audio
+        SiliconeIcon::FileArchive => "\u{E30D}",   // file-archive
+        SiliconeIcon::FileApp => "\u{E426}",       // app-window
+        SiliconeIcon::FileDoc => "\u{E0CC}",       // file-text
+        SiliconeIcon::Update => "\u{E07B}",        // circle-arrow-up
+        SiliconeIcon::ArrowUp => "\u{E04A}",       // arrow-up
+        SiliconeIcon::ArrowDown => "\u{E042}",     // arrow-down
+        SiliconeIcon::Bug => "\u{E20C}",           // bug
+        SiliconeIcon::Extract => "\u{E2CD}",       // archive-restore
+        SiliconeIcon::Key => "\u{E4A3}",           // key-round
     }
+}
+
+/// Renders a Lucide icon glyph centered at `c` with soft rounded geometry.
+pub fn paint_icon(painter: &Painter, c: Pos2, size: f32, icon: SiliconeIcon, color: Color32) {
+    let font_size = (size * 1.15).clamp(11.0, 26.0);
+    let pos = Pos2::new(c.x.round(), c.y.round());
+    painter.text(
+        pos,
+        Align2::CENTER_CENTER,
+        lucide_glyph(icon),
+        FontId::proportional(font_size),
+        color,
+    );
+}
+
+/// Paints a subtle warm coffee-bean / paper grain texture over `rect` for `cappuccino_crema`.
+pub fn paint_theme_texture(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    theme: &ThemeConfig,
+) {
+    if theme.preset_id != "cappuccino_crema" || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+
+    let id = egui::Id::NULL.with("cappuccino_crema_grain_tex");
+    let tex = if let Some(cached) = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        cached
+    } else {
+        const SIZE: usize = 128;
+        let hash2d = |x: usize, y: usize| -> u32 {
+            let mut h = (x as u32).wrapping_mul(374_761_393)
+                ^ (y as u32).wrapping_mul(668_265_263);
+            h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+            h ^ (h >> 16)
+        };
+        let mut pixels = Vec::with_capacity(SIZE * SIZE);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let xm1 = (x + SIZE - 1) % SIZE;
+                let xp1 = (x + 1) % SIZE;
+                let ym1 = (y + SIZE - 1) % SIZE;
+                let yp1 = (y + 1) % SIZE;
+                let weighted = (hash2d(x, y) & 0xFF) * 2
+                    + (hash2d(xm1, y) & 0xFF)
+                    + (hash2d(xp1, y) & 0xFF)
+                    + (hash2d(x, ym1) & 0xFF)
+                    + (hash2d(x, yp1) & 0xFF);
+                let norm = weighted as f32 / (6.0 * 255.0);
+                let alpha = (3.0 + norm * 9.0).round().clamp(3.0, 12.0) as u8;
+                pixels.push(Color32::from_rgba_unmultiplied(92, 62, 36, alpha));
+            }
+        }
+        let img = egui::ColorImage::new([SIZE, SIZE], pixels);
+        let handle = ctx.load_texture(
+            "cappuccino_crema_grain",
+            img,
+            egui::TextureOptions {
+                magnification: egui::TextureFilter::Linear,
+                minification: egui::TextureFilter::Linear,
+                wrap_mode: egui::TextureWrapMode::Repeat,
+                ..Default::default()
+            },
+        );
+        ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+        handle
+    };
+
+    painter.image(
+        tex.id(),
+        rect,
+        Rect::from_min_max(
+            Pos2::ZERO,
+            Pos2::new(rect.width() / 128.0, rect.height() / 128.0),
+        ),
+        Color32::WHITE,
+    );
 }
 
 #[cfg(test)]
@@ -1827,73 +2155,203 @@ mod tests {
     #[test]
     fn silicone_palette_adapts_to_all_seven_presets_with_legible_contrast() {
         let presets = ThemeConfig::presets();
-        assert_eq!(presets.len(), 7);
+        assert_eq!(presets.len(), 9);
         for theme in &presets {
-            let pal = SiliconePalette::from_theme(theme);
-            assert!(
-                contrast_ratio(pal.text_primary, pal.bg) >= 4.5,
-                "primary text contrast too low on bg for {}",
-                theme.name
-            );
-            assert!(
-                contrast_ratio(pal.text_primary, pal.surface) >= 4.0,
-                "primary text contrast too low on surface for {}",
-                theme.name
-            );
-            assert!(
-                contrast_ratio(pal.contrast_ink(pal.accent), pal.accent) >= 4.5,
-                "accent button ink contrast too low for {}",
-                theme.name
-            );
-            assert_ne!(pal.bg, Color32::BLACK);
-            assert_ne!(pal.bg, Color32::WHITE);
+            for style in [UiStyle::SoftSilicone, UiStyle::SoftSilicone2] {
+                let pal = SiliconePalette::from_theme_and_style(theme, style);
+                assert_eq!(pal.v2, style == UiStyle::SoftSilicone2);
+                assert!(
+                    contrast_ratio(pal.text_primary, pal.bg) >= 4.5,
+                    "primary text contrast too low on bg for {}",
+                    theme.name
+                );
+                assert!(
+                    contrast_ratio(pal.text_primary, pal.surface) >= 4.0,
+                    "primary text contrast too low on surface for {}",
+                    theme.name
+                );
+                assert!(
+                    contrast_ratio(pal.contrast_ink(pal.accent), pal.accent) >= 4.5,
+                    "accent button ink contrast too low for {}",
+                    theme.name
+                );
+                assert!(
+                    contrast_ratio(pal.accent_ink, pal.surface) >= 4.5,
+                    "accent_ink contrast too low on surface for {}",
+                    theme.name
+                );
+                assert_ne!(pal.bg, Color32::BLACK);
+                assert_ne!(pal.bg, Color32::WHITE);
+            }
         }
 
         let mint = SiliconePalette::from_theme(&ThemeConfig::mint_clay());
+        assert!(!mint.v2);
         assert_eq!(mint.bg, Color32::from_rgb(238, 234, 226));
         assert_eq!(mint.surface, Color32::from_rgb(249, 246, 240));
         assert_eq!(mint.accent, Color32::from_rgb(158, 228, 200));
         assert_eq!(mint.warning, Color32::from_rgb(246, 226, 153));
         assert_eq!(mint.danger, Color32::from_rgb(243, 166, 166));
+
+        let porcelain = SiliconePalette::from_theme_and_style(
+            &ThemeConfig::porcelain_mint(),
+            UiStyle::SoftSilicone2,
+        );
+        assert!(porcelain.v2);
+        assert_eq!(porcelain.bg, Color32::from_rgb(230, 227, 220));
+        assert_eq!(porcelain.bg_sidebar, Color32::from_rgb(221, 217, 208));
+        assert_eq!(porcelain.surface, Color32::from_rgb(236, 234, 228));
+        assert_eq!(porcelain.surface_elevated, Color32::from_rgb(242, 240, 234));
+        assert_eq!(porcelain.recessed, Color32::from_rgb(216, 212, 204));
+        assert_eq!(porcelain.accent, Color32::from_rgb(180, 224, 201));
+        assert_eq!(porcelain.success, Color32::from_rgb(175, 217, 195));
+        assert_eq!(porcelain.warning, Color32::from_rgb(228, 208, 148));
+        assert_eq!(porcelain.danger, Color32::from_rgb(223, 145, 141));
+        assert_eq!(porcelain.text_primary, Color32::from_rgb(62, 59, 55));
+        assert_eq!(porcelain.text_secondary, Color32::from_rgb(107, 104, 98));
+        assert_eq!(porcelain.text_muted, Color32::from_rgb(134, 130, 123));
+        assert_eq!(porcelain.focus_glow, Color32::from_rgb(207, 253, 230));
+        assert_eq!(porcelain.bezel, Color32::from_rgb(202, 199, 192));
+        assert_eq!(porcelain.tab_track, Color32::from_rgb(158, 154, 147));
+
+        let cappuccino = SiliconePalette::from_theme_and_style(
+            &ThemeConfig::cappuccino_crema(),
+            UiStyle::SoftSilicone2,
+        );
+        assert!(cappuccino.v2);
+        assert_eq!(cappuccino.bg, Color32::from_rgb(239, 227, 208));
+        assert_eq!(cappuccino.bg_sidebar, Color32::from_rgb(228, 211, 186));
+        assert_eq!(cappuccino.surface, Color32::from_rgb(247, 239, 226));
+        assert_eq!(cappuccino.surface_elevated, Color32::from_rgb(251, 245, 235));
+        assert_eq!(cappuccino.recessed, Color32::from_rgb(223, 205, 180));
+        assert_eq!(cappuccino.accent, Color32::from_rgb(216, 168, 114));
+        assert_eq!(cappuccino.success, Color32::from_rgb(159, 196, 162));
+        assert_eq!(cappuccino.warning, Color32::from_rgb(242, 214, 174));
+        assert_eq!(cappuccino.danger, Color32::from_rgb(217, 140, 122));
+        assert_eq!(cappuccino.text_primary, Color32::from_rgb(54, 38, 27));
+        assert_eq!(cappuccino.text_secondary, Color32::from_rgb(95, 72, 54));
+        assert_eq!(cappuccino.text_muted, Color32::from_rgb(122, 96, 76));
+        assert_eq!(cappuccino.bezel, Color32::from_rgb(214, 194, 168));
+        assert_eq!(cappuccino.tab_track, Color32::from_rgb(168, 144, 120));
+        assert_eq!(cappuccino.focus_glow, Color32::from_rgb(242, 214, 174));
+        assert!(contrast_ratio(cappuccino.accent_ink, cappuccino.surface) >= 4.8);
     }
 
     #[test]
     fn silicone_widgets_render_cleanly_across_themes() {
         for theme in ThemeConfig::presets() {
-            let pal = SiliconePalette::from_theme(&theme);
-            let ctx = egui::Context::default();
-            let mut flag = true;
-            let mut slider_val = 4u32;
-            let mut text = String::from("test");
-            let mut multi = String::from("https://example.com");
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let _ = silicone_pill_button(ui, &pal, "+ URL", Some(SiliconeIcon::Link), true, None);
-                let _ = silicone_small_pill_button(ui, &pal, "Copiar");
-                let _ = silicone_icon_button(
-                    ui,
-                    &pal,
-                    SiliconeIcon::Trash,
-                    28.0,
-                    false,
-                    Some(pal.danger),
-                    "Excluir",
-                );
-                let _ = silicone_segmented_tab(ui, &pal, "Todas", true);
-                let _ = silicone_switch(ui, &pal, &mut flag, "Ativo");
-                let _ = silicone_checkbox(ui, &pal, &mut flag);
-                let _ = silicone_slider(ui, &pal, &mut slider_val, 1..=12, "Conexões", "");
-                let _ = silicone_text_input(ui, "t_in", &pal, &mut text, "Buscar...", 180.0, false, true);
-                let _ = silicone_text_input_multiline(ui, "t_multi", &pal, &mut multi, "", 3, 220.0, false);
-                let _ = silicone_dropdown(ui, "t_dd", &theme, "Mint Clay", 140.0, |ui| {
-                    let _ = silicone_dropdown_item(ui, &pal, "Mint Clay", true);
+            for style in [UiStyle::SoftSilicone, UiStyle::SoftSilicone2] {
+                let pal = SiliconePalette::from_theme_and_style(&theme, style);
+                let ctx = egui::Context::default();
+                crate::glass::set_active_ui_style(&ctx, style);
+                let mut flag = true;
+                let mut slider_val = 4u32;
+                let mut text = String::from("test");
+                let mut multi = String::from("https://example.com");
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    silicone_card_frame_for_style(&theme, style, Margin::same(8))
+                        .show(ui, |ui| {
+                            let _ = silicone_pill_button(
+                                ui,
+                                &pal,
+                                "+ URL",
+                                Some(SiliconeIcon::Grabber),
+                                true,
+                                None,
+                            );
+                            let _ = silicone_small_pill_button(ui, &pal, "Copiar");
+                            let _ = ui.add_enabled_ui(false, |ui| {
+                                silicone_pill_button(ui, &pal, "Disabled", None, false, None)
+                            });
+                            let _ = silicone_icon_button(
+                                ui,
+                                &pal,
+                                SiliconeIcon::Trash,
+                                28.0,
+                                false,
+                                Some(pal.danger),
+                                "Excluir",
+                            );
+                            silicone_tabs_tray_frame(&pal).show(ui, |ui| {
+                                let _ = silicone_segmented_tab(ui, &pal, "Todas", true);
+                                let _ = silicone_segmented_tab(ui, &pal, "Vídeos", false);
+                            });
+                            let _ = silicone_switch(ui, &pal, &mut flag, "Ativo");
+                            let _ = silicone_checkbox(ui, &pal, &mut flag);
+                            let _ = silicone_slider(
+                                ui,
+                                &pal,
+                                &mut slider_val,
+                                1..=12,
+                                "Conexões",
+                                "",
+                            );
+                            let _ = silicone_text_input(
+                                ui,
+                                "t_in",
+                                &pal,
+                                &mut text,
+                                "Buscar...",
+                                180.0,
+                                false,
+                                true,
+                            );
+                            let _ = silicone_text_input_multiline(
+                                ui,
+                                "t_multi",
+                                &pal,
+                                &mut multi,
+                                "",
+                                3,
+                                220.0,
+                                false,
+                            );
+                            let _ = silicone_dropdown(
+                                ui,
+                                "t_dd",
+                                &theme,
+                                "Mint Clay",
+                                140.0,
+                                |ui| {
+                                    let _ = silicone_dropdown_item(ui, &pal, "Mint Clay", true);
+                                },
+                            );
+                            let _ = silicone_alert_pill(
+                                ui,
+                                &pal,
+                                SiliconeAlertKind::Success,
+                                "OK",
+                            );
+                            let _ = silicone_alert_pill(
+                                ui,
+                                &pal,
+                                SiliconeAlertKind::Warning,
+                                "Aviso",
+                            );
+                            let _ = silicone_alert_pill(
+                                ui,
+                                &pal,
+                                SiliconeAlertKind::Error,
+                                "Erro",
+                            );
+                            silicone_progress_bar(ui, &pal, 0.65, pal.accent, 8.0);
+                            silicone_mini_traffic_pill(ui, &pal, 128_000, 12_000, &[]);
+                        });
+                    silicone_panel_frame_for_style(&theme, style, Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label("Panel");
+                        });
+                    if theme.preset_id == "cappuccino_crema" {
+                        paint_theme_texture(
+                            &ctx,
+                            ui.painter(),
+                            Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 240.0)),
+                            &theme,
+                        );
+                    }
                 });
-                let _ = silicone_alert_pill(ui, &pal, SiliconeAlertKind::Success, "OK");
-                let _ = silicone_alert_pill(ui, &pal, SiliconeAlertKind::Warning, "Aviso");
-                let _ = silicone_alert_pill(ui, &pal, SiliconeAlertKind::Error, "Erro");
-                silicone_progress_bar(ui, &pal, 0.65, pal.accent, 8.0);
-                silicone_mini_traffic_pill(ui, &pal, 128_000, 12_000, &[]);
-            });
-            out.textures_delta.clear();
+                out.textures_delta.clear();
+            }
         }
     }
 
@@ -1902,6 +2360,7 @@ mod tests {
         let theme = ThemeConfig::mint_clay();
         let pal = SiliconePalette::from_theme(&theme);
         let ctx = egui::Context::default();
+        register_icon_font(&ctx);
         let mut text = String::from("D:\\Users\\Downloads");
         let mut input_rect = Rect::NOTHING;
         let mut btn_rect = Rect::NOTHING;
@@ -1929,5 +2388,182 @@ mod tests {
             btn_rect,
             input_rect
         );
+    }
+
+    #[test]
+    fn silicone_new_icons_disabled_icon_button_and_progress_bar_width_render_cleanly() {
+        let theme = ThemeConfig::mint_clay();
+        let pal = SiliconePalette::from_theme(&theme);
+        let ctx = egui::Context::default();
+        register_icon_font(&ctx);
+        let mut disabled_btn_rect = Rect::NOTHING;
+        let mut bar_rect = Rect::NOTHING;
+        let mut min_bar_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for icon in [
+                SiliconeIcon::ArrowUp,
+                SiliconeIcon::ArrowDown,
+                SiliconeIcon::Bug,
+                SiliconeIcon::Update,
+                SiliconeIcon::Extract,
+                SiliconeIcon::Key,
+                SiliconeIcon::Folder,
+                SiliconeIcon::FileArchive,
+                SiliconeIcon::Compress,
+            ] {
+                let _ = silicone_icon_button(ui, &pal, icon, 28.0, false, None, "");
+            }
+
+            disabled_btn_rect = ui
+                .add_enabled_ui(false, |ui| {
+                    silicone_icon_button(ui, &pal, SiliconeIcon::Bug, 30.0, true, None, "Disabled")
+                })
+                .inner
+                .rect;
+
+            bar_rect = ui
+                .scope(|ui| {
+                    silicone_progress_bar_width(ui, &pal, 0.5, pal.accent, 140.0, 8.0);
+                })
+                .response
+                .rect;
+            min_bar_rect = ui
+                .scope(|ui| {
+                    silicone_progress_bar_width(ui, &pal, 0.25, pal.accent, 10.0, 8.0);
+                })
+                .response
+                .rect;
+        });
+        out.textures_delta.clear();
+        assert_eq!(disabled_btn_rect.size(), Vec2::splat(30.0));
+        assert_eq!(bar_rect.size(), Vec2::new(140.0, 8.0));
+        assert_eq!(min_bar_rect.size(), Vec2::new(24.0, 8.0));
+    }
+
+    #[test]
+    fn silicone_widgets_clamp_within_extreme_widths() {
+        let theme = ThemeConfig::mint_clay();
+        let pal = SiliconePalette::from_theme(&theme);
+
+        for avail_w in [300.0_f32, 440.0, 1600.0] {
+            let ctx = egui::Context::default();
+            register_icon_font(&ctx);
+            let mut text = String::from("https://example.com/path/to/archive.tar.gz");
+            let mut multi = String::from("https://example.com/a\nhttps://example.com/b");
+            let mut slider_val = 6u32;
+
+            let mut input_rect = Rect::NOTHING;
+            let mut multi_rect = Rect::NOTHING;
+            let mut dropdown_rect = Rect::NOTHING;
+            let mut slider_rect = Rect::NOTHING;
+            let mut tabs_rect = Rect::NOTHING;
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(avail_w.max(800.0), 800.0),
+                )),
+                ..Default::default()
+            };
+
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                ui.set_max_width(avail_w);
+                input_rect = silicone_text_input(
+                    ui,
+                    "clamp_in",
+                    &pal,
+                    &mut text,
+                    "Buscar...",
+                    520.0,
+                    false,
+                    true,
+                )
+                .rect;
+                multi_rect = silicone_text_input_multiline(
+                    ui,
+                    "clamp_multi",
+                    &pal,
+                    &mut multi,
+                    "URLs...",
+                    2,
+                    520.0,
+                    false,
+                )
+                .rect;
+                dropdown_rect = ui
+                    .scope(|ui| {
+                        let _ = silicone_dropdown(
+                            ui,
+                            "clamp_drop",
+                            &theme,
+                            "Seleção com texto muito longo para testar recorte",
+                            480.0,
+                            |ui| {
+                                let _ = silicone_dropdown_item(ui, &pal, "Item", true);
+                            },
+                        );
+                    })
+                    .response
+                    .rect;
+                slider_rect = silicone_slider(
+                    ui,
+                    &pal,
+                    &mut slider_val,
+                    1..=16,
+                    "Conexões",
+                    "",
+                )
+                .rect;
+                tabs_rect = silicone_tabs_tray_frame(&pal)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for label in [
+                                "Todas",
+                                "Ativos",
+                                "Pausados",
+                                "Concluídos",
+                                "Com Erro",
+                            ] {
+                                let _ = silicone_segmented_tab(
+                                    ui,
+                                    &pal,
+                                    label,
+                                    label == "Todas",
+                                );
+                            }
+                        });
+                    })
+                    .response
+                    .rect;
+            });
+            out.textures_delta.clear();
+
+            let limit = avail_w + 1.0;
+            assert!(
+                input_rect.width() <= limit,
+                "silicone_text_input width {} exceeded {limit} at avail_w={avail_w}",
+                input_rect.width()
+            );
+            assert!(
+                multi_rect.width() <= limit,
+                "silicone_text_input_multiline width {} exceeded {limit} at avail_w={avail_w}",
+                multi_rect.width()
+            );
+            assert!(
+                dropdown_rect.width() <= limit,
+                "silicone_dropdown width {} exceeded {limit} at avail_w={avail_w}",
+                dropdown_rect.width()
+            );
+            assert!(
+                slider_rect.width() <= limit,
+                "silicone_slider width {} exceeded {limit} at avail_w={avail_w}",
+                slider_rect.width()
+            );
+            assert!(
+                tabs_rect.width() <= limit,
+                "silicone_tabs_tray_frame width {} exceeded {limit} at avail_w={avail_w}",
+                tabs_rect.width()
+            );
+        }
     }
 }

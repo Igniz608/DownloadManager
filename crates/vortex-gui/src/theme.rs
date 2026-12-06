@@ -31,7 +31,7 @@ pub fn apply_theme_with_style(ctx: &egui::Context, theme: &ThemeConfig, ui_style
     let text_muted = to_c32(theme.text_muted);
     let border = to_c32(theme.border);
     let is_glass = ui_style == UiStyle::LiquidGlass;
-    let is_silicone = ui_style == UiStyle::SoftSilicone;
+    let is_silicone = ui_style.is_silicone();
     let cr = if is_glass || is_silicone {
         CornerRadius::same(16)
     } else {
@@ -44,7 +44,7 @@ pub fn apply_theme_with_style(ctx: &egui::Context, theme: &ThemeConfig, ui_style
     };
 
     if is_silicone {
-        let pal = crate::silicone::SiliconePalette::from_theme(theme);
+        let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
         visuals.panel_fill = pal.bg;
         visuals.window_fill = pal.surface_elevated;
         visuals.extreme_bg_color = pal.recessed;
@@ -339,25 +339,27 @@ mod tests {
     #[test]
     fn soft_silicone_style_derives_matte_palette_for_all_themes() {
         for theme in ThemeConfig::presets() {
-            let ctx = egui::Context::default();
-            apply_theme_with_style(&ctx, &theme, UiStyle::SoftSilicone);
-            let slot = if theme.dark_mode {
-                egui::Theme::Dark
-            } else {
-                egui::Theme::Light
-            };
-            let style = ctx.style_of(slot);
-            let pal = crate::silicone::SiliconePalette::from_theme(&theme);
-            assert_eq!(style.visuals.panel_fill, pal.bg);
-            assert_eq!(style.visuals.extreme_bg_color, pal.recessed);
-            assert_eq!(style.visuals.strong_text_color(), pal.text_primary);
-            assert_eq!(style.visuals.widgets.inactive.corner_radius, CornerRadius::same(16));
-            assert_eq!(style.visuals.window_corner_radius, CornerRadius::same(18));
-            assert_eq!(style.visuals.widgets.inactive.bg_stroke, Stroke::NONE);
-            assert_eq!(style.visuals.widgets.hovered.bg_stroke, Stroke::NONE);
-            assert_eq!(style.visuals.widgets.active.bg_stroke, Stroke::NONE);
-            assert_eq!(style.visuals.widgets.open.bg_stroke, Stroke::NONE);
-            assert_eq!(style.visuals.window_stroke, Stroke::NONE);
+            for ui_style in [UiStyle::SoftSilicone, UiStyle::SoftSilicone2] {
+                let ctx = egui::Context::default();
+                apply_theme_with_style(&ctx, &theme, ui_style);
+                let slot = if theme.dark_mode {
+                    egui::Theme::Dark
+                } else {
+                    egui::Theme::Light
+                };
+                let style = ctx.style_of(slot);
+                let pal = crate::silicone::SiliconePalette::from_theme_and_style(&theme, ui_style);
+                assert_eq!(style.visuals.panel_fill, pal.bg);
+                assert_eq!(style.visuals.extreme_bg_color, pal.recessed);
+                assert_eq!(style.visuals.strong_text_color(), pal.text_primary);
+                assert_eq!(style.visuals.widgets.inactive.corner_radius, CornerRadius::same(16));
+                assert_eq!(style.visuals.window_corner_radius, CornerRadius::same(18));
+                assert_eq!(style.visuals.widgets.inactive.bg_stroke, Stroke::NONE);
+                assert_eq!(style.visuals.widgets.hovered.bg_stroke, Stroke::NONE);
+                assert_eq!(style.visuals.widgets.active.bg_stroke, Stroke::NONE);
+                assert_eq!(style.visuals.widgets.open.bg_stroke, Stroke::NONE);
+                assert_eq!(style.visuals.window_stroke, Stroke::NONE);
+            }
         }
     }
 }

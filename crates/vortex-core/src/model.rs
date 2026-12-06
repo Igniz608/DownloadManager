@@ -398,6 +398,8 @@ impl ThemeConfig {
             Self::dracula(),
             Self::clean_light(),
             Self::mint_clay(),
+            Self::porcelain_mint(),
+            Self::cappuccino_crema(),
         ]
     }
 
@@ -613,6 +615,60 @@ impl ThemeConfig {
             sidebar_width: 215.0,
         }
     }
+
+    pub fn porcelain_mint() -> Self {
+        Self {
+            preset_id: "porcelain_mint".into(),
+            name: "Porcelain Mint".into(),
+            dark_mode: false,
+            bg_primary: [230, 227, 220, 255],
+            bg_secondary: [221, 217, 208, 255],
+            bg_card: [236, 234, 228, 255],
+            bg_hover: [224, 220, 212, 255],
+            accent: [180, 224, 201, 255],
+            accent_hover: [207, 253, 230, 255],
+            text_primary: [62, 59, 55, 255],
+            text_muted: [120, 116, 109, 255],
+            border: [202, 199, 192, 255],
+            success: [175, 217, 195, 255],
+            warning: [228, 208, 148, 255],
+            error: [223, 145, 141, 255],
+            corner_radius: 16.0,
+            font_scale: 1.0,
+            row_height: 60.0,
+            compact_mode: false,
+            show_segment_bars: true,
+            show_speed_graph: true,
+            sidebar_width: 215.0,
+        }
+    }
+
+    pub fn cappuccino_crema() -> Self {
+        Self {
+            preset_id: "cappuccino_crema".into(),
+            name: "Cappuccino Crema".into(),
+            dark_mode: false,
+            bg_primary: [239, 227, 208, 255],
+            bg_secondary: [228, 211, 186, 255],
+            bg_card: [247, 239, 226, 255],
+            bg_hover: [234, 219, 196, 255],
+            accent: [216, 168, 114, 255],
+            accent_hover: [242, 214, 174, 255],
+            text_primary: [54, 38, 27, 255],
+            text_muted: [117, 92, 72, 255],
+            border: [210, 191, 166, 255],
+            success: [159, 196, 162, 255],
+            warning: [242, 214, 174, 255],
+            error: [217, 140, 122, 255],
+            corner_radius: 16.0,
+            font_scale: 1.0,
+            row_height: 60.0,
+            compact_mode: false,
+            show_segment_bars: true,
+            show_speed_graph: true,
+            sidebar_width: 215.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -621,22 +677,51 @@ pub enum UiStyle {
     Classic,
     LiquidGlass,
     SoftSilicone,
+    SoftSilicone2,
 }
 
 impl UiStyle {
-    pub const ALL: [Self; 3] = [Self::Classic, Self::LiquidGlass, Self::SoftSilicone];
+    pub const ALL: [Self; 4] = [
+        Self::Classic,
+        Self::LiquidGlass,
+        Self::SoftSilicone,
+        Self::SoftSilicone2,
+    ];
 
     pub const fn is_frameless(self) -> bool {
-        matches!(self, Self::LiquidGlass | Self::SoftSilicone)
+        matches!(
+            self,
+            Self::LiquidGlass | Self::SoftSilicone | Self::SoftSilicone2
+        )
     }
 
     pub const fn is_modern(self) -> bool {
-        matches!(self, Self::LiquidGlass | Self::SoftSilicone)
+        matches!(
+            self,
+            Self::LiquidGlass | Self::SoftSilicone | Self::SoftSilicone2
+        )
+    }
+
+    pub const fn is_silicone(self) -> bool {
+        matches!(self, Self::SoftSilicone | Self::SoftSilicone2)
     }
 }
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppLanguage {
+    #[default]
+    System,
+    PtBr,
+    En,
+    Es,
+}
+
+impl AppLanguage {
+    pub const ALL: [Self; 4] = [Self::System, Self::PtBr, Self::En, Self::Es];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -665,6 +750,8 @@ pub struct AppSettings {
     pub close_to_tray: CloseToTrayMode,
     #[serde(default)]
     pub ui_style: UiStyle,
+    #[serde(default)]
+    pub language: AppLanguage,
     pub ipc_port: u16,
     pub ipc_token: String,
     pub yt_dlp_path: Option<String>,
@@ -686,8 +773,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         let dl_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
         Self {
-            default_download_dir: dl_dir.join("VortexDL"),
-            categorize_into_subfolders: true,
+            default_download_dir: dl_dir,
+            categorize_into_subfolders: false,
             max_concurrent_downloads: 4,
             default_connections: 8,
             speed_limit_kbps: 0,
@@ -697,6 +784,7 @@ impl Default for AppSettings {
             use_embedded_webview: true,
             close_to_tray: CloseToTrayMode::WhenDownloading,
             ui_style: UiStyle::Classic,
+            language: AppLanguage::System,
             ipc_port: 17654,
             ipc_token: Uuid::new_v4().to_string(),
             yt_dlp_path: None,
@@ -954,12 +1042,39 @@ mod tests {
         assert_eq!(parsed.ui_style, UiStyle::Classic);
 
         let presets = ThemeConfig::presets();
-        assert_eq!(presets.len(), 7);
+        assert_eq!(presets.len(), 9);
         assert!(!presets.iter().any(|p| p.preset_id.starts_with("liquid_glass_")));
         let mint = presets.iter().find(|p| p.preset_id == "mint_clay").expect("mint_clay preset");
         assert_eq!(mint.bg_primary, [238, 234, 226, 255]);
         assert_eq!(mint.bg_card, [249, 246, 240, 255]);
         assert_eq!(mint.accent, [158, 228, 200, 255]);
+        let porcelain = presets.iter().find(|p| p.preset_id == "porcelain_mint").expect("porcelain_mint preset");
+        assert_eq!(porcelain.bg_primary, [230, 227, 220, 255]);
+        assert_eq!(porcelain.bg_card, [236, 234, 228, 255]);
+        assert_eq!(porcelain.accent, [180, 224, 201, 255]);
+        let cappuccino = presets.iter().find(|p| p.preset_id == "cappuccino_crema").expect("cappuccino_crema preset");
+        assert_eq!(cappuccino.bg_primary, [239, 227, 208, 255]);
+        assert_eq!(cappuccino.accent_hover, [242, 214, 174, 255]);
+
+        let s2_json = serde_json::to_string(&UiStyle::SoftSilicone2).unwrap();
+        let s2_parsed: UiStyle = serde_json::from_str(&s2_json).unwrap();
+        assert_eq!(s2_parsed, UiStyle::SoftSilicone2);
+        assert!(s2_parsed.is_silicone());
+        assert!(s2_parsed.is_frameless());
+        assert!(s2_parsed.is_modern());
+
+        let defaults = AppSettings::default();
+        assert!(!defaults.categorize_into_subfolders);
+        assert_ne!(
+            defaults.default_download_dir.file_name().and_then(|s| s.to_str()),
+            Some("VortexDL")
+        );
+        assert_eq!(defaults.language, AppLanguage::System);
+        for lang in AppLanguage::ALL {
+            let l_json = serde_json::to_string(&lang).unwrap();
+            let l_parsed: AppLanguage = serde_json::from_str(&l_json).unwrap();
+            assert_eq!(l_parsed, lang);
+        }
     }
 
     #[test]

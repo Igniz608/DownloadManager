@@ -4,6 +4,7 @@ mod app;
 mod diagnostics;
 mod format;
 mod glass;
+mod i18n;
 mod silicone;
 mod taskbar;
 mod theme;
@@ -30,30 +31,7 @@ use vortex_core::state::load_settings;
 
 pub fn render_tray_icon_rgba(badge: TrayBadgeStatus) -> Vec<u8> {
     let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * size + x) * 4) as usize;
-            if dist <= 14.5 {
-                let in_arrow = (dx.abs() < 3.0 && y >= 7 && y <= 20)
-                    || (y >= 16 && y <= 23 && dx.abs() <= (24 - y) as f32);
-                if in_arrow {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
-                } else {
-                    rgba[idx] = 124;
-                    rgba[idx + 1] = 92;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
-    }
+    let mut rgba = include_bytes!("../assets/icon32.rgba").to_vec();
 
     let badge_rgb = match badge {
         TrayBadgeStatus::Idle => None,
@@ -365,7 +343,12 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 680.0])
-            .with_min_inner_size([680.0, 480.0])
+            .with_min_inner_size([440.0, 340.0])
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            })
             .with_decorations(!boot_ui_style.is_frameless())
             .with_title("VortexDL — Next-Gen Rust Download Manager"),
         ..Default::default()

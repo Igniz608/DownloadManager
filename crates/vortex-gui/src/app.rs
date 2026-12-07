@@ -1,7 +1,7 @@
 use crate::format::{format_bytes, format_duration, format_eta, format_speed};
 use crate::i18n::{
     ResolvedLang, detect_system_language, language_option_label, language_short_code,
-    resolve_language, tr, tr_category, tr_priority, tr_status,
+    resolve_language, tr, tr_category, tr_on_all_complete, tr_priority, tr_status,
 };
 use crate::theme::{apply_theme_with_style, from_c32, to_c32};
 use egui::{
@@ -30,14 +30,76 @@ use vortex_core::media_engine::plan_video_compression;
 use vortex_core::model::{
     AppLanguage, CloseToTrayMode, CompressionJobSnapshot, DownloadId, DownloadItem, DownloadKind,
     DownloadStatus, ExtractorKind, ExtractorProfile, FileCategory, MAX_DOWNLOAD_PRIORITY,
-    MIN_DOWNLOAD_PRIORITY, MediaProbeResult, NewDownloadRequest, NewMediaRequest, PackageId,
-    ThemeConfig, UiStyle, VideoCompressionCodec, VideoCompressionLevel, VideoProbeInfo,
+    MIN_DOWNLOAD_PRIORITY, MediaProbeResult, NewDownloadRequest, NewMediaRequest,
+    OnAllCompleteAction, PackageId, ThemeConfig, UiStyle, VideoCompressionCodec,
+    VideoCompressionLevel, VideoProbeInfo,
 };
 use vortex_core::package_grabber::extract_urls_from_text;
 use vortex_core::updater::{
     ReleaseUpdateInfo, UpdateLaunchOutcome, check_for_updates, current_app_version,
     download_and_launch_update,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostActionPoll {
+    Idle,
+    StartedCountdown,
+    CountingDown(u64),
+    Execute(OnAllCompleteAction),
+}
+
+#[derive(Debug, Clone, Default)]
+struct PostDownloadActionState {
+    action: OnAllCompleteAction,
+    seen_in_progress: bool,
+    baseline_finished: usize,
+    countdown_deadline: Option<Instant>,
+}
+
+impl PostDownloadActionState {
+    fn set_action(&mut self, action: OnAllCompleteAction, in_progress: usize, finished: usize) {
+        self.action = action;
+        self.countdown_deadline = None;
+        self.seen_in_progress = in_progress > 0;
+        self.baseline_finished = finished;
+    }
+
+    fn cancel(&mut self) {
+        self.action = OnAllCompleteAction::None;
+        self.seen_in_progress = false;
+        self.countdown_deadline = None;
+    }
+
+    fn poll(&mut self, in_progress: usize, finished: usize, now: Instant) -> PostActionPoll {
+        if self.action == OnAllCompleteAction::None {
+            return PostActionPoll::Idle;
+        }
+        if let Some(deadline) = self.countdown_deadline {
+            if in_progress > 0 {
+                self.countdown_deadline = None;
+                self.seen_in_progress = true;
+                self.baseline_finished = finished;
+                return PostActionPoll::Idle;
+            }
+            if now >= deadline {
+                let act = self.action;
+                self.cancel();
+                return PostActionPoll::Execute(act);
+            }
+            let remaining = deadline.saturating_duration_since(now).as_secs() + 1;
+            return PostActionPoll::CountingDown(remaining);
+        }
+        if in_progress > 0 {
+            self.seen_in_progress = true;
+            return PostActionPoll::Idle;
+        }
+        if self.seen_in_progress && finished > self.baseline_finished {
+            self.countdown_deadline = Some(now + Duration::from_secs(30));
+            return PostActionPoll::StartedCountdown;
+        }
+        PostActionPoll::Idle
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
@@ -246,6 +308,7 @@ pub struct VortexApp {
     diagnostics: crate::diagnostics::DiagnosticsRecorder,
     diagnostic_preview_cache: String,
     sidebar_collapsed: bool,
+    post_complete: PostDownloadActionState,
 }
 
 impl VortexApp {
@@ -389,6 +452,7 @@ impl VortexApp {
             taskbar_progress: crate::taskbar::TaskbarProgressController::new(),
             diagnostics,
             diagnostic_preview_cache: String::new(),
+            post_complete: PostDownloadActionState::default(),
         }
     }
 
@@ -902,6 +966,7 @@ impl eframe::App for VortexApp {
         self.poll_pending_auto_download();
         self.sync_tray_badge();
         self.sync_taskbar_progress();
+        self.poll_post_download_action(ctx);
 
         if matches!(*self.update_status.lock(), AppUpdateStatus::ReadyToRestart) && !self.quit_requested {
             self.quit_requested = true;
@@ -927,6 +992,7 @@ impl eframe::App for VortexApp {
         let repaint_ms = if active_count > 0
             || self.pending_auto_download.is_some()
             || self.manager.is_browser_resolution_active()
+            || self.post_complete.countdown_deadline.is_some()
         {
             100
         } else {
@@ -1009,6 +1075,7 @@ impl eframe::App for VortexApp {
         self.render_delete_confirm_modal(&ctx, &theme);
         self.render_video_compress_modal(&ctx, &snap, &theme);
         self.render_update_modal(&ctx, &theme);
+        self.render_post_complete_modal(&ctx, &theme);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1104,7 +1171,7 @@ impl VortexApp {
                             let needs_restart = ui_style != self.boot_ui_style;
                             let frameless = self.boot_ui_style.is_frameless();
                             let avail_w = ui.available_width();
-                            let inline_dropdowns = avail_w >= 1240.0 && !is_glass;
+                            let inline_dropdowns = avail_w >= 1420.0 && !is_glass;
 
                             // Row 1: actions on the left (wrapped within bounded width),
                             // restart + vector window controls pinned top-right
@@ -1653,6 +1720,59 @@ impl VortexApp {
         if let Some(l) = lang_switch_to {
             self.manager.settings.write().language = l;
             self.persist_settings_or_notify();
+        }
+
+        let cur_action = self.post_complete.action;
+        let action_btn_text = format!(
+            "{}: {}",
+            tr(lang, "Ao concluir"),
+            tr_on_all_complete(lang, cur_action)
+        );
+        let mut action_switch_to: Option<OnAllCompleteAction> = None;
+        if is_silicone {
+            let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, cur_style);
+            crate::silicone::silicone_dropdown(
+                ui,
+                "quick_on_complete",
+                theme,
+                &action_btn_text,
+                164.0,
+                |ui| {
+                    for act in OnAllCompleteAction::ALL {
+                        let lbl = tr_on_all_complete(lang, act);
+                        if crate::silicone::silicone_dropdown_item(
+                            ui,
+                            &pal,
+                            lbl,
+                            act == cur_action,
+                        )
+                        .clicked()
+                            && act != cur_action
+                        {
+                            action_switch_to = Some(act);
+                        }
+                    }
+                },
+            );
+        } else {
+            egui::ComboBox::from_id_salt("quick_on_complete")
+                .selected_text(action_btn_text)
+                .width(164.0)
+                .height(220.0)
+                .show_ui(ui, |ui| {
+                    for act in OnAllCompleteAction::ALL {
+                        let lbl = tr_on_all_complete(lang, act);
+                        if ui.selectable_label(act == cur_action, lbl).clicked()
+                            && act != cur_action
+                        {
+                            action_switch_to = Some(act);
+                        }
+                    }
+                });
+        }
+        if let Some(act) = action_switch_to {
+            let (in_progress, finished) = self.in_progress_and_finished_counts();
+            self.post_complete.set_action(act, in_progress, finished);
         }
     }
 
@@ -2381,6 +2501,37 @@ impl VortexApp {
     }
 
     fn render_notices_bar(&mut self, ui: &mut Ui, snap: &ManagerSnapshot, theme: &ThemeConfig) {
+        let lang = self.lang();
+        if self.post_complete.action != OnAllCompleteAction::None
+            && self.post_complete.countdown_deadline.is_none()
+        {
+            let act_lbl = tr_on_all_complete(lang, self.post_complete.action);
+            egui::Sides::new().shrink_left().truncate().show(
+                ui,
+                |ui| {
+                    ui.label(RichText::new("•").color(to_c32(theme.warning)));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} {}",
+                                tr(lang, "Ação agendada ao finalizar todos os downloads:"),
+                                act_lbl
+                            ))
+                            .small()
+                            .color(to_c32(theme.text_primary)),
+                        )
+                        .truncate(),
+                    );
+                },
+                |ui| {
+                    if styled_small_button(ui, tr(lang, "Cancelar"), theme).clicked() {
+                        self.post_complete.cancel();
+                    }
+                },
+            );
+            ui.add_space(4.0);
+        }
+
         if let Some(latest) = snap.notifications.last() {
             let dot_color = if latest.is_error {
                 to_c32(theme.error)
@@ -5487,7 +5638,6 @@ impl VortexApp {
                         )
                         .changed();
                     });
-                    ui.add_space(8.0);
                     centered_wrap_row(ui, 10.0, 8.0, |ui| {
                         ui.label("Extrator Padrão:");
                         let names: Vec<(String, String)> = settings
@@ -6371,6 +6521,8 @@ impl VortexApp {
         ui.heading(tr(lang, "Configurações"));
         ui.add_space(8.0);
         let mut changed = false;
+        let cur_action = self.post_complete.action;
+        let mut next_action: Option<OnAllCompleteAction> = None;
         {
             let mut s = self.manager.settings.write();
             let sys_lang = detect_system_language();
@@ -6414,6 +6566,58 @@ impl VortexApp {
                                         let lbl = language_option_label(l, sys_lang);
                                         if ui.selectable_value(&mut s.language, l, lbl).changed() {
                                             changed = true;
+                                        }
+                                    }
+                                });
+                        }
+                    });
+                    let cur_action_lbl = tr_on_all_complete(lang, cur_action);
+                    centered_wrap_row(ui, 10.0, 8.0, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}:",
+                                tr(lang, "Ação ao finalizar todos os downloads")
+                            ))
+                            .strong(),
+                        );
+                        if ui_style.is_silicone() {
+                            let pal = crate::silicone::SiliconePalette::from_theme_and_style(
+                                theme, ui_style,
+                            );
+                            crate::silicone::silicone_dropdown(
+                                ui,
+                                "settings_on_complete",
+                                theme,
+                                cur_action_lbl,
+                                200.0,
+                                |ui| {
+                                    for act in OnAllCompleteAction::ALL {
+                                        let lbl = tr_on_all_complete(lang, act);
+                                        if crate::silicone::silicone_dropdown_item(
+                                            ui,
+                                            &pal,
+                                            lbl,
+                                            act == cur_action,
+                                        )
+                                        .clicked()
+                                            && act != cur_action
+                                        {
+                                            next_action = Some(act);
+                                        }
+                                    }
+                                },
+                            );
+                        } else {
+                            egui::ComboBox::from_id_salt("settings_on_complete")
+                                .selected_text(cur_action_lbl)
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    for act in OnAllCompleteAction::ALL {
+                                        let lbl = tr_on_all_complete(lang, act);
+                                        if ui.selectable_label(act == cur_action, lbl).clicked()
+                                            && act != cur_action
+                                        {
+                                            next_action = Some(act);
                                         }
                                     }
                                 });
@@ -6623,6 +6827,10 @@ impl VortexApp {
         }
         if changed {
             self.persist_settings_or_notify();
+        }
+        if let Some(act) = next_action {
+            let (in_progress, finished) = self.in_progress_and_finished_counts();
+            self.post_complete.set_action(act, in_progress, finished);
         }
 
         ui.add_space(12.0);
@@ -7674,7 +7882,6 @@ impl VortexApp {
                                 }
                             });
                         });
-                    ui.add_space(8.0);
                 }
 
                 centered_wrap_row(ui, 10.0, 8.0, |ui| {
@@ -8317,6 +8524,196 @@ impl VortexApp {
             });
         if !open && !is_busy {
             self.show_update_modal = false;
+        }
+    }
+
+    fn in_progress_and_finished_counts(&self) -> (usize, usize) {
+        let dls = self.manager.downloads.read();
+        let mut in_progress = dls
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.status,
+                    DownloadStatus::Queued
+                        | DownloadStatus::Probing
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Merging
+                        | DownloadStatus::Extracting
+                )
+            })
+            .count();
+        if self.pending_auto_download.is_some() {
+            in_progress += 1;
+        }
+        let finished = dls.iter().filter(|d| d.status.is_finished()).count();
+        (in_progress, finished)
+    }
+
+    fn poll_post_download_action(&mut self, ctx: &egui::Context) {
+        let (in_progress, finished) = self.in_progress_and_finished_counts();
+        match self.post_complete.poll(in_progress, finished, Instant::now()) {
+            PostActionPoll::StartedCountdown => {
+                Self::restore_main_window(ctx);
+            }
+            PostActionPoll::Execute(action) => {
+                self.execute_post_download_action(ctx, action);
+            }
+            PostActionPoll::Idle | PostActionPoll::CountingDown(_) => {}
+        }
+    }
+
+    fn execute_post_download_action(&mut self, ctx: &egui::Context, action: OnAllCompleteAction) {
+        self.manager.persist_on_exit();
+        match action {
+            OnAllCompleteAction::None => {}
+            OnAllCompleteAction::CloseApp => {
+                self.quit_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            OnAllCompleteAction::Sleep => {
+                #[cfg(windows)]
+                {
+                    #[link(name = "powrprof")]
+                    unsafe extern "system" {
+                        fn SetSuspendState(
+                            hibernate: u8,
+                            force: u8,
+                            wakeup_events_disabled: u8,
+                        ) -> u8;
+                    }
+                    unsafe {
+                        let _ = SetSuspendState(0, 0, 0);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::process::Command::new("systemctl").arg("suspend").spawn();
+                }
+            }
+            OnAllCompleteAction::Hibernate => {
+                #[cfg(windows)]
+                {
+                    #[link(name = "powrprof")]
+                    unsafe extern "system" {
+                        fn SetSuspendState(
+                            hibernate: u8,
+                            force: u8,
+                            wakeup_events_disabled: u8,
+                        ) -> u8;
+                    }
+                    let ok = unsafe { SetSuspendState(1, 0, 0) } != 0;
+                    if !ok {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        let _ = std::process::Command::new("shutdown")
+                            .args(["/h"])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn();
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::process::Command::new("systemctl").arg("hibernate").spawn();
+                }
+            }
+            OnAllCompleteAction::Restart => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let _ = std::process::Command::new("shutdown")
+                        .args(["/r", "/t", "0"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::process::Command::new("systemctl").arg("reboot").spawn();
+                }
+            }
+            OnAllCompleteAction::Shutdown => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let _ = std::process::Command::new("shutdown")
+                        .args(["/s", "/t", "0"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::process::Command::new("systemctl").arg("poweroff").spawn();
+                }
+            }
+        }
+    }
+
+    fn render_post_complete_modal(&mut self, ctx: &egui::Context, theme: &ThemeConfig) {
+        let Some(deadline) = self.post_complete.countdown_deadline else {
+            return;
+        };
+        let lang = self.lang();
+        let ui_style = crate::glass::active_ui_style(ctx);
+        let now = Instant::now();
+        let remaining_secs = deadline.saturating_duration_since(now).as_secs_f32();
+        let frac = (remaining_secs / 30.0).clamp(0.0, 1.0);
+        let secs_ceil = remaining_secs.ceil().max(1.0) as u64;
+        let action = self.post_complete.action;
+        let action_label = tr_on_all_complete(lang, action);
+
+        let mut cancel_clicked = false;
+        let mut execute_now_clicked = false;
+
+        styled_window(tr(lang, "Contagem regressiva — Ação Pós-Download"), theme, ctx)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([420.0, 175.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(tr(lang, "Todos os downloads foram concluídos."))
+                        .strong()
+                        .color(to_c32(theme.text_primary)),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} {secs_ceil}s: {action_label}",
+                        tr(lang, "A ação será executada automaticamente em"),
+                    ))
+                    .color(to_c32(theme.text_muted)),
+                );
+                ui.add_space(10.0);
+                if ui_style.is_silicone() {
+                    let pal =
+                        crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
+                    crate::silicone::silicone_progress_bar(ui, &pal, frac, pal.warning, 10.0);
+                } else {
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_height(8.0)
+                            .fill(to_c32(theme.warning)),
+                    );
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if styled_button(ui, tr(lang, "Cancelar"), theme).clicked() {
+                        cancel_clicked = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if accent_button(ui, tr(lang, "Executar agora"), theme).clicked() {
+                            execute_now_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if cancel_clicked {
+            self.post_complete.cancel();
+        } else if execute_now_clicked {
+            self.post_complete.cancel();
+            self.execute_post_download_action(ctx, action);
         }
     }
 }
@@ -9405,6 +9802,41 @@ mod tests {
         }
         assert_eq!(crate::glass::ui_style_label(UiStyle::Classic), "Clássica");
         assert_eq!(crate::glass::ui_style_label(UiStyle::LiquidGlass), "Liquid Glass");
+    }
+
+    #[test]
+    fn post_download_action_state_triggers_countdown_and_resets_cleanly() {
+        let mut st = PostDownloadActionState::default();
+        let t0 = Instant::now();
+
+        st.set_action(OnAllCompleteAction::Shutdown, 0, 2);
+        assert_eq!(st.poll(0, 2, t0), PostActionPoll::Idle);
+
+        assert_eq!(st.poll(1, 2, t0 + Duration::from_secs(1)), PostActionPoll::Idle);
+        assert_eq!(st.poll(0, 2, t0 + Duration::from_secs(2)), PostActionPoll::Idle);
+
+        assert_eq!(
+            st.poll(0, 3, t0 + Duration::from_secs(3)),
+            PostActionPoll::StartedCountdown
+        );
+
+        assert_eq!(st.poll(1, 3, t0 + Duration::from_secs(5)), PostActionPoll::Idle);
+        assert!(st.countdown_deadline.is_none());
+
+        assert_eq!(
+            st.poll(0, 4, t0 + Duration::from_secs(10)),
+            PostActionPoll::StartedCountdown
+        );
+        match st.poll(0, 4, t0 + Duration::from_secs(20)) {
+            PostActionPoll::CountingDown(secs) => assert!(secs <= 21 && secs >= 19),
+            other => panic!("expected CountingDown, got {other:?}"),
+        }
+        assert_eq!(
+            st.poll(0, 4, t0 + Duration::from_secs(41)),
+            PostActionPoll::Execute(OnAllCompleteAction::Shutdown)
+        );
+        assert_eq!(st.action, OnAllCompleteAction::None);
+        assert!(st.countdown_deadline.is_none());
     }
 
     #[test]

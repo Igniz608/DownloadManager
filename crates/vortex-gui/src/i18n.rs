@@ -1,4 +1,4 @@
-use vortex_core::model::{AppLanguage, DownloadStatus, FileCategory};
+use vortex_core::model::{AppLanguage, DownloadStatus, FileCategory, OnAllCompleteAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedLang {
@@ -164,6 +164,29 @@ pub fn tr_priority(lang: ResolvedLang, priority: i32) -> &'static str {
             1 => "Alta",
             _ => "Urgente",
         },
+    }
+}
+
+pub fn tr_on_all_complete(lang: ResolvedLang, action: OnAllCompleteAction) -> &'static str {
+    match (lang, action) {
+        (ResolvedLang::PtBr, OnAllCompleteAction::None) => "Nenhuma",
+        (ResolvedLang::En, OnAllCompleteAction::None) => "None",
+        (ResolvedLang::Es, OnAllCompleteAction::None) => "Ninguna",
+        (ResolvedLang::PtBr, OnAllCompleteAction::CloseApp) => "Fechar VortexDL",
+        (ResolvedLang::En, OnAllCompleteAction::CloseApp) => "Close VortexDL",
+        (ResolvedLang::Es, OnAllCompleteAction::CloseApp) => "Cerrar VortexDL",
+        (ResolvedLang::PtBr, OnAllCompleteAction::Sleep) => "Suspender",
+        (ResolvedLang::En, OnAllCompleteAction::Sleep) => "Sleep",
+        (ResolvedLang::Es, OnAllCompleteAction::Sleep) => "Suspender",
+        (ResolvedLang::PtBr, OnAllCompleteAction::Hibernate) => "Hibernar",
+        (ResolvedLang::En, OnAllCompleteAction::Hibernate) => "Hibernate",
+        (ResolvedLang::Es, OnAllCompleteAction::Hibernate) => "Hibernar",
+        (ResolvedLang::PtBr, OnAllCompleteAction::Restart) => "Reiniciar PC",
+        (ResolvedLang::En, OnAllCompleteAction::Restart) => "Restart PC",
+        (ResolvedLang::Es, OnAllCompleteAction::Restart) => "Reiniciar PC",
+        (ResolvedLang::PtBr, OnAllCompleteAction::Shutdown) => "Desligar PC",
+        (ResolvedLang::En, OnAllCompleteAction::Shutdown) => "Shut Down PC",
+        (ResolvedLang::Es, OnAllCompleteAction::Shutdown) => "Apagar PC",
     }
 }
 
@@ -401,6 +424,42 @@ pub fn tr(lang: ResolvedLang, pt: &'static str) -> &'static str {
         (ResolvedLang::En, "Baixar") => "Download",
         (ResolvedLang::Es, "Baixar") => "Descargar",
 
+        // Post-download actions
+        (ResolvedLang::En, "Ao concluir") => "On complete",
+        (ResolvedLang::Es, "Ao concluir") => "Al finalizar",
+        (ResolvedLang::En, "Ação ao finalizar todos os downloads") => {
+            "Action when all downloads finish"
+        }
+        (ResolvedLang::Es, "Ação ao finalizar todos os downloads") => {
+            "Acción al finalizar todas las descargas"
+        }
+        (ResolvedLang::En, "Ação agendada ao finalizar todos os downloads:") => {
+            "Scheduled action when all downloads finish:"
+        }
+        (ResolvedLang::Es, "Ação agendada ao finalizar todos os downloads:") => {
+            "Acción programada al finalizar todas las descargas:"
+        }
+        (ResolvedLang::En, "Executar agora") => "Run now",
+        (ResolvedLang::Es, "Executar agora") => "Ejecutar ahora",
+        (ResolvedLang::En, "Contagem regressiva — Ação Pós-Download") => {
+            "Countdown — Post-Download Action"
+        }
+        (ResolvedLang::Es, "Contagem regressiva — Ação Pós-Download") => {
+            "Cuenta regresiva — Acción Post-Descarga"
+        }
+        (ResolvedLang::En, "Todos os downloads foram concluídos.") => {
+            "All downloads have finished."
+        }
+        (ResolvedLang::Es, "Todos os downloads foram concluídos.") => {
+            "Todas las descargas han finalizado."
+        }
+        (ResolvedLang::En, "A ação será executada automaticamente em") => {
+            "The action will run automatically in"
+        }
+        (ResolvedLang::Es, "A ação será executada automaticamente em") => {
+            "La acción se ejecutará automáticamente en"
+        }
+
         _ => pt,
     }
 }
@@ -437,5 +496,17 @@ mod tests {
         );
         assert_eq!(tr_priority(ResolvedLang::En, 1), "High");
         assert_eq!(tr_priority(ResolvedLang::Es, -1), "Baja");
+        assert_eq!(
+            tr_on_all_complete(ResolvedLang::PtBr, OnAllCompleteAction::Shutdown),
+            "Desligar PC"
+        );
+        assert_eq!(
+            tr_on_all_complete(ResolvedLang::En, OnAllCompleteAction::Sleep),
+            "Sleep"
+        );
+        assert_eq!(
+            tr_on_all_complete(ResolvedLang::Es, OnAllCompleteAction::Shutdown),
+            "Apagar PC"
+        );
     }
 }

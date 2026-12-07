@@ -712,6 +712,28 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OnAllCompleteAction {
+    #[default]
+    None,
+    CloseApp,
+    Sleep,
+    Hibernate,
+    Restart,
+    Shutdown,
+}
+
+impl OnAllCompleteAction {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::CloseApp,
+        Self::Sleep,
+        Self::Hibernate,
+        Self::Restart,
+        Self::Shutdown,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AppLanguage {
     #[default]
     System,
@@ -1074,6 +1096,11 @@ mod tests {
             let l_json = serde_json::to_string(&lang).unwrap();
             let l_parsed: AppLanguage = serde_json::from_str(&l_json).unwrap();
             assert_eq!(l_parsed, lang);
+        }
+        for act in OnAllCompleteAction::ALL {
+            let a_json = serde_json::to_string(&act).unwrap();
+            let a_parsed: OnAllCompleteAction = serde_json::from_str(&a_json).unwrap();
+            assert_eq!(a_parsed, act);
         }
     }
 

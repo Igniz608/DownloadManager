@@ -21,6 +21,7 @@ use winreg::{RegKey, enums::*};
 pub struct PingResponse {
     pub app: &'static str,
     pub version: &'static str,
+    pub extension_version: Option<String>,
     pub active_downloads: usize,
     pub total_speed_bps: u64,
 }
@@ -137,9 +138,11 @@ pub fn spawn_ipc_server(manager: Arc<DownloadManager>, port: u16) {
 
 async fn handle_ping(State(mgr): State<Arc<DownloadManager>>) -> Json<PingResponse> {
     let snap = mgr.snapshot();
+    let exe_hint = std::env::current_exe().ok();
     Json(PingResponse {
         app: "VortexDL",
         version: env!("CARGO_PKG_VERSION"),
+        extension_version: bundled_extension_version(exe_hint.as_deref()),
         active_downloads: snap.active_count,
         total_speed_bps: snap.total_download_bps,
     })
@@ -914,6 +917,58 @@ pub fn register_browser_native_host_for(
     Ok(registered)
 }
 
+pub fn parse_extension_manifest_version(raw: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let ver = val.get("version")?.as_str()?.trim();
+    if ver.is_empty() {
+        None
+    } else {
+        Some(ver.to_string())
+    }
+}
+
+pub fn bundled_extension_version(exe_hint: Option<&Path>) -> Option<String> {
+    let ext_dir = resolve_extension_dir(exe_hint)?;
+    let raw = std::fs::read_to_string(ext_dir.join("manifest.json")).ok()?;
+    parse_extension_manifest_version(&raw)
+}
+
+pub fn sync_registered_browser_extensions(gui_exe: &Path) -> Result<Vec<String>> {
+    #[cfg(windows)]
+    {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let mut active_browsers = Vec::new();
+        for kind in BrowserKind::ALL {
+            let key_path = match kind {
+                BrowserKind::Chrome => Some(r"Software\Google\Chrome\NativeMessagingHosts\com.vortexdl.host"),
+                BrowserKind::Edge => Some(r"Software\Microsoft\Edge\NativeMessagingHosts\com.vortexdl.host"),
+                BrowserKind::Brave => Some(r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.vortexdl.host"),
+                BrowserKind::Vivaldi => Some(r"Software\Vivaldi\NativeMessagingHosts\com.vortexdl.host"),
+                BrowserKind::Opera => Some(r"Software\Google\Chrome\NativeMessagingHosts\com.vortexdl.host"),
+                BrowserKind::Firefox => Some(r"Software\Mozilla\NativeMessagingHosts\com.vortexdl.host"),
+            };
+            if let Some(kp) = key_path {
+                if hkcu.open_subkey(kp).is_ok() {
+                    active_browsers.push(kind);
+                }
+            }
+        }
+        if active_browsers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let host_exe = gui_exe
+            .parent()
+            .map(|p| p.join("vortex-native-host.exe"))
+            .unwrap_or_else(|| PathBuf::from("vortex-native-host.exe"));
+        register_browser_native_host_for(&host_exe, None, Some(&active_browsers))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = gui_exe;
+        Ok(Vec::new())
+    }
+}
+
 pub fn unregister_browser_integration() {
     #[cfg(windows)]
     {
@@ -1058,5 +1113,15 @@ mod tests {
         assert!(!preferences_has_external_uninstall(&updated, EDGE_STORE_EXTENSION_ID));
         assert!(preferences_has_external_uninstall(&updated, "otherid"));
         assert!(updated.contains("\"other\":1"));
+    }
+
+    #[test]
+    fn parse_extension_manifest_version_extracts_semver() {
+        assert_eq!(
+            parse_extension_manifest_version(r#"{"name":"VortexDL","version":"1.0.1"}"#),
+            Some("1.0.1".to_string())
+        );
+        assert_eq!(parse_extension_manifest_version(r#"{"version":""}"#), None);
+        assert_eq!(parse_extension_manifest_version("not-json"), None);
     }
 }

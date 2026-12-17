@@ -672,25 +672,25 @@ pub fn add_slider<'a>(ui: &mut Ui, slider: egui::Slider<'a>) -> egui::Response {
     .inner
 }
 
-pub fn handle_frameless_window_resize(ctx: &egui::Context) {
+pub fn handle_frameless_window_resize(ctx: &egui::Context) -> bool {
     let (maximized, fullscreen) = ctx.input(|i| {
         let vp = i.viewport();
         (vp.maximized.unwrap_or(false), vp.fullscreen.unwrap_or(false))
     });
     if maximized || fullscreen {
-        return;
+        return false;
     }
 
     let rect = ctx.content_rect();
-    if rect.width() < 50.0 || rect.height() < 50.0 {
-        return;
+    if rect.width() < 8.0 || rect.height() < 8.0 {
+        return false;
     }
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
-        return;
+        return false;
     };
 
-    let edge = 6.0;
-    let corner = 10.0;
+    let edge = 7.0;
+    let corner = 12.0;
     let left = pos.x <= rect.left() + edge;
     let right = pos.x >= rect.right() - edge;
     let top = pos.y <= rect.top() + edge;
@@ -727,6 +727,9 @@ pub fn handle_frameless_window_resize(ctx: &egui::Context) {
         if ctx.input(|i| i.pointer.primary_pressed()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
         }
+        true
+    } else {
+        false
     }
 }
 

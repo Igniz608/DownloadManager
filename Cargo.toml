@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.24"
+version = "0.1.25"
 edition = "2024"
 
 [workspace.dependencies]
@@ -16,7 +16,7 @@ thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.44", features = ["full"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "gzip", "brotli", "deflate", "cookies"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "socks", "http2", "json", "stream", "gzip", "brotli", "deflate", "cookies"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
 url = "2.5"

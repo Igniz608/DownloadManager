@@ -20,10 +20,11 @@ use std::time::Duration;
 use tray_icon::menu::{Menu, MenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 use vortex_core::ipc_server::{
-    BrowserKind, is_edge_store_extension_suppressed, open_browser_extensions_page,
-    open_edge_store_listing, open_firefox_xpi_installer, register_browser_native_host_for,
-    register_magnet_protocol_handler, resolve_extension_dir, resolve_firefox_xpi_path,
-    spawn_ipc_server, unregister_browser_integration,
+    BrowserKind, bundled_extension_version, is_edge_store_extension_suppressed,
+    open_browser_extensions_page, open_edge_store_listing, open_firefox_xpi_installer,
+    register_browser_native_host_for, register_magnet_protocol_handler, resolve_extension_dir,
+    resolve_firefox_xpi_path, spawn_ipc_server, sync_registered_browser_extensions,
+    unregister_browser_integration,
 };
 use vortex_core::manager::{DownloadManager, is_torrent_request};
 use vortex_core::model::NewDownloadRequest;
@@ -314,6 +315,23 @@ fn main() -> eframe::Result<()> {
         spawn_ipc_server(mgr.clone(), port);
         mgr
     };
+
+    if let Ok(gui_exe) = std::env::current_exe() {
+        if let Some(bundled_ver) = bundled_extension_version(Some(&gui_exe)) {
+            let prev_ver = manager.settings.read().last_synced_extension_version.clone();
+            if prev_ver.as_deref() != Some(bundled_ver.as_str()) {
+                let synced = sync_registered_browser_extensions(&gui_exe).unwrap_or_default();
+                manager.settings.write().last_synced_extension_version = Some(bundled_ver.clone());
+                let _ = manager.save_current_settings();
+                if prev_ver.is_some() && !synced.is_empty() {
+                    manager.push_notice(format!(
+                        "Extensão VortexDL v{bundled_ver} sincronizada automaticamente ({}).",
+                        synced.join(", ")
+                    ));
+                }
+            }
+        }
+    }
 
     let mut opened_torrent = false;
     for arg in &cli_args {

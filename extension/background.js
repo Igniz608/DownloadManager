@@ -170,23 +170,52 @@ async function sendToVortex(endpoint, payload) {
   });
 }
 
-async function collectCookiesHeader(url) {
-  try {
-    const cookies = await chrome.cookies.getAll({ url });
-    if (cookies && cookies.length > 0) {
-      return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
-    }
-  } catch (_) {}
-  return "";
+async function collectCookiesHeader(url, incognito = false) {
+  return collectMergedCookiesHeader([url], incognito);
 }
 
-async function collectMergedCookiesHeader(urls) {
+function expandRelatedAuthUrls(urls) {
+  const expanded = [];
+  const seen = new Set();
+  const push = (u) => {
+    if (u && typeof u === "string" && u.startsWith("http") && !seen.has(u)) {
+      seen.add(u);
+      expanded.push(u);
+    }
+  };
+  for (const raw of urls || []) {
+    push(raw);
+    try {
+      const host = new URL(raw).hostname.toLowerCase();
+      if (host.endsWith(".googleusercontent.com") || host.endsWith(".google.com")) {
+        push("https://drive.google.com/");
+        push("https://docs.google.com/");
+      }
+    } catch (_) {}
+  }
+  return expanded;
+}
+
+async function resolveCookieStoreId(incognito) {
+  if (!incognito || !chrome.cookies.getAllCookieStores) return undefined;
+  try {
+    const stores = await chrome.cookies.getAllCookieStores();
+    const match = (stores || []).find((s) => s && s.id && s.id !== "0");
+    return match ? match.id : undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
+async function collectMergedCookiesHeader(urls, incognito = false) {
   const seenNames = new Set();
   const pairs = [];
-  for (const url of urls) {
-    if (!url || !url.startsWith("http")) continue;
+  const storeId = await resolveCookieStoreId(incognito);
+  const targets = expandRelatedAuthUrls(urls);
+  for (const url of targets) {
     try {
-      const cookies = await chrome.cookies.getAll({ url });
+      const query = storeId ? { url, storeId } : { url };
+      const cookies = await chrome.cookies.getAll(query);
       for (const c of cookies || []) {
         if (!seenNames.has(c.name)) {
           seenNames.add(c.name);
@@ -289,7 +318,13 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     const hdrs = {};
     for (const h of details.requestHeaders || []) {
       const name = h.name.toLowerCase();
-      if (name === "referer" || name === "user-agent" || name === "origin" || name === "cookie") {
+      if (
+        name === "referer" ||
+        name === "user-agent" ||
+        name === "origin" ||
+        name === "cookie" ||
+        name === "authorization"
+      ) {
         hdrs[h.name] = h.value || "";
       }
     }
@@ -372,50 +407,27 @@ function isClearlyIgnoredAsset(item) {
   const lastSeg = urlPath.split("/").pop() || "";
   const extFromUrl = lastSeg.includes(".") ? lastSeg.split(".").pop() : "";
   const ext = extFromName || extFromUrl;
-  const ignoredWebExts = ["html", "htm", "css", "js", "mjs", "json", "xml", "svg", "txt"];
-  return Boolean(ext && ignoredWebExts.includes(ext));
+  const mime = (item.mime || "").toLowerCase();
+
+  if (ext === "mht" || ext === "mhtml") {
+    return true;
+  }
+  if (
+    (mime.startsWith("text/html") ||
+      mime.startsWith("application/xhtml+xml") ||
+      mime.startsWith("multipart/related")) &&
+    (!ext || ext === "html" || ext === "htm" || ext === "xhtml" || ext === "mht" || ext === "mhtml")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function shouldInterceptDownload(item, settings) {
-  const url = item.finalUrl || item.url || "";
-  const filename = extractDownloadFilename(item);
-  const extFromName = filename.includes(".") ? filename.split(".").pop().toLowerCase() : "";
-  const urlPath = url.toLowerCase().split("?")[0].split("#")[0];
-  const lastSeg = urlPath.split("/").pop() || "";
-  const extFromUrl = lastSeg.includes(".") ? lastSeg.split(".").pop() : "";
-  const ext = extFromName || extFromUrl;
-
-  if (isClearlyIgnoredAsset(item)) {
+  if (!settings || settings.interceptDownloads === false) {
     return false;
   }
-
-  const matchesExt =
-    Boolean(ext) &&
-    (settings.interceptExtensions.includes(ext) || /^r\d{2}$/.test(ext) || /^\d{3}$/.test(ext));
-
-  const mime = (item.mime || "").toLowerCase();
-  const matchesMime =
-    mime.startsWith("video/") ||
-    mime.startsWith("audio/") ||
-    mime.includes("zip") ||
-    mime.includes("rar") ||
-    mime.includes("7z") ||
-    mime.includes("tar") ||
-    mime.includes("gzip") ||
-    mime.includes("x-bzip2") ||
-    mime.includes("x-xz") ||
-    mime.includes("x-msdownload") ||
-    mime.includes("x-msi") ||
-    mime.includes("iso9660") ||
-    mime.includes("bittorrent") ||
-    mime.includes("android.package-archive") ||
-    mime === "application/octet-stream" ||
-    mime === "application/pdf" ||
-    mime === "application/epub+zip";
-
-  const totalSize = item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : 0;
-  const largeEnough = totalSize > 0 && totalSize >= settings.minSizeBytes;
-  return matchesExt || matchesMime || largeEnough;
+  return !isClearlyIgnoredAsset(item);
 }
 
 async function buildDownloadHeaders(item, url) {
@@ -424,7 +436,10 @@ async function buildDownloadHeaders(item, url) {
   if (item.referrer && !headers.Referer) {
     headers.Referer = item.referrer;
   }
-  const cookieStr = await collectCookiesHeader(url);
+  const cookieStr = await collectMergedCookiesHeader(
+    [url, item.finalUrl, item.url, item.referrer],
+    Boolean(item.incognito)
+  );
   if (cookieStr && !headers.Cookie) {
     headers.Cookie = cookieStr;
   }
@@ -531,7 +546,7 @@ async function decideHeldDownload(entry, trigger) {
         if (!entry.decisionTimer) {
           entry.decisionTimer = setTimeout(() => {
             decideHeldDownload(entry, "timeout");
-          }, 500);
+          }, 180);
         }
         return;
       }
@@ -1505,7 +1520,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         const resp = await fetch(`${API_BASE}/api/ping`);
         if (resp.ok) {
-          sendResponse({ online: true, data: await resp.json() });
+          const data = await resp.json();
+          checkExtensionUpdateFromPing(data).catch(() => {});
+          sendResponse({ online: true, data });
           return;
         }
       } catch (_) {}
@@ -1514,3 +1531,87 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   })();
   return true;
 });
+
+function compareSemver(a, b) {
+  const pa = String(a || "0").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || "0").split(".").map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+let lastExtUpdateCheckMs = 0;
+
+async function checkExtensionUpdateFromPing(pingData) {
+  const targetVer = pingData?.extension_version;
+  if (!targetVer) return;
+  const manifest = chrome.runtime.getManifest();
+  const currentVer = manifest?.version || "0.0.0";
+  if (compareSemver(targetVer, currentVer) <= 0) return;
+
+  if (manifest.update_url) {
+    if (chrome.runtime.requestUpdateCheck) {
+      chrome.runtime.requestUpdateCheck(() => {
+        void chrome.runtime.lastError;
+      });
+    }
+    return;
+  }
+
+  // Unpacked / local extension: reload once per version within a 60s cooldown
+  const now = Date.now();
+  if (chrome.storage.session) {
+    try {
+      const st = await chrome.storage.session.get("vortexLastReloadAttempt");
+      const prev = st.vortexLastReloadAttempt;
+      if (prev && prev.version === targetVer && now - prev.ts < 60000) {
+        return;
+      }
+      await chrome.storage.session.set({
+        vortexLastReloadAttempt: { version: targetVer, ts: now },
+      });
+    } catch (_) {}
+  }
+  extLog("extension.autoReload", { from: currentVer, to: targetVer });
+  setTimeout(() => {
+    try {
+      chrome.runtime.reload();
+    } catch (_) {}
+  }, 400);
+}
+
+async function pollExtensionUpdateIfDue(force = false) {
+  const now = Date.now();
+  if (!force && now - lastExtUpdateCheckMs < 180000) return;
+  lastExtUpdateCheckMs = now;
+  try {
+    const resp = await fetch(`${API_BASE}/api/ping`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      await checkExtensionUpdateFromPing(data);
+    }
+  } catch (_) {}
+}
+
+if (chrome.runtime.onUpdateAvailable) {
+  chrome.runtime.onUpdateAvailable.addListener(() => {
+    try {
+      chrome.runtime.reload();
+    } catch (_) {}
+  });
+}
+
+if (chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    pollExtensionUpdateIfDue(true).catch(() => {});
+  });
+}
+
+pollExtensionUpdateIfDue(true).catch(() => {});

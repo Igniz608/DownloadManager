@@ -567,10 +567,27 @@ impl VortexApp {
         tracing::debug!("restore_main_window triggered");
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(440.0, 340.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
         #[cfg(windows)]
         bring_main_window_to_front();
+    }
+
+    fn enforce_viewport_min_size(&self, ctx: &egui::Context) {
+        let (vp, any_down) = ctx.input(|i| (i.viewport().clone(), i.pointer.any_down()));
+        if any_down {
+            return;
+        }
+        if let Some(target) = compute_min_viewport_recovery(
+            vp.inner_rect,
+            vp.maximized == Some(true),
+            vp.fullscreen == Some(true),
+            vp.minimized == Some(true),
+        ) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(440.0, 340.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+        }
     }
 
     fn tray_counts(&self) -> (usize, usize, usize) {
@@ -765,6 +782,7 @@ impl VortexApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
             !new_style.is_frameless(),
         ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(440.0, 340.0)));
         self.boot_ui_style = new_style;
         self.last_applied_theme_hash = 0;
         self.last_applied_window_theme_hash = 0;
@@ -1004,6 +1022,7 @@ impl eframe::App for VortexApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.clamp_initial_viewport_if_needed(&ctx);
+        self.enforce_viewport_min_size(&ctx);
         self.sync_theme(&ctx);
         self.check_clipboard();
         self.handle_dropped_files(&ctx);
@@ -1013,9 +1032,12 @@ impl eframe::App for VortexApp {
             let s = self.manager.settings.read();
             (s.theme.clone(), s.ui_style)
         };
-        if self.boot_ui_style.is_frameless() {
-            crate::glass::handle_frameless_window_resize(&ctx);
-        }
+        let on_resize_edge = if self.boot_ui_style.is_frameless() {
+            crate::glass::handle_frameless_window_resize(&ctx)
+        } else {
+            false
+        };
+        let _ = on_resize_edge;
         if ui_style == UiStyle::LiquidGlass {
             crate::glass::paint_ambient_backdrop(
                 &ctx.layer_painter(egui::LayerId::background()),
@@ -1171,7 +1193,10 @@ impl VortexApp {
                             let needs_restart = ui_style != self.boot_ui_style;
                             let frameless = self.boot_ui_style.is_frameless();
                             let avail_w = ui.available_width();
+                            let viewport_h = ui.ctx().content_rect().height();
                             let inline_dropdowns = avail_w >= 1420.0 && !is_glass;
+                            let show_second_row =
+                                !inline_dropdowns && !(viewport_h > 1.0 && viewport_h < 420.0);
 
                             // Row 1: actions on the left (wrapped within bounded width),
                             // restart + vector window controls pinned top-right
@@ -1290,7 +1315,17 @@ impl VortexApp {
                             );
 
                             if let Some(drag_resp) = drag_resp {
-                                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                                let on_edge = ui
+                                    .ctx()
+                                    .input(|i| i.pointer.hover_pos())
+                                    .is_some_and(|p| {
+                                        let r = ui.ctx().content_rect();
+                                        p.x <= r.left() + 7.0
+                                            || p.x >= r.right() - 7.0
+                                            || p.y <= r.top() + 7.0
+                                            || p.y >= r.bottom() - 7.0
+                                    });
+                                if !on_edge && drag_resp.drag_started_by(egui::PointerButton::Primary) {
                                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                                 }
                                 if drag_resp.double_clicked() {
@@ -1303,7 +1338,7 @@ impl VortexApp {
                                 }
                             }
 
-                            if !inline_dropdowns {
+                            if show_second_row {
                                 ui.add_space(if is_silicone { 4.0 } else { 5.0 });
                                 // Row 2: left-to-right utility bar (speed + non-shifting dropdowns)
                                 ui.horizontal_wrapped(|ui| {
@@ -2930,12 +2965,16 @@ impl VortexApp {
             });
         ui.add_space(6.0);
 
-        ScrollArea::vertical().show(ui, |ui| {
-            for item in items {
-                self.render_download_card(ui, item, theme);
-                ui.add_space(6.0);
-            }
-        });
+        ScrollArea::vertical()
+            .id_salt("downloads_list_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                for item in items {
+                    self.render_download_card(ui, item, theme);
+                    ui.add_space(6.0);
+                }
+            });
     }
 
     fn render_download_card(&mut self, ui: &mut Ui, item: &DownloadItem, theme: &ThemeConfig) {
@@ -3465,11 +3504,14 @@ impl VortexApp {
                                 ui.ctx().request_repaint();
                             }
                         }
-                        if let Some(ref err) = item.error {
-                            ui.label(RichText::new("•").small().color(pal.text_muted));
-                            ui.label(RichText::new(err).small().color(pal.danger));
-                        }
                     });
+                    if let Some(ref err) = item.error {
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(err).small().color(pal.danger))
+                                .wrap(),
+                        );
+                    }
                     return;
                 }
                 let avail_w = ui.available_width();
@@ -3911,10 +3953,14 @@ impl VortexApp {
                             }
                         }
                     }
-                    if let Some(ref err) = item.error {
-                        ui.label(RichText::new(err).small().color(to_c32(theme.error)));
-                    }
                 });
+                if let Some(ref err) = item.error {
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(err).small().color(to_c32(theme.error)))
+                            .wrap(),
+                    );
+                }
 
                 if is_selected {
                     ui.add_space(6.0);
@@ -9062,6 +9108,26 @@ fn compute_initial_viewport_clamp(
     }
 }
 
+fn compute_min_viewport_recovery(
+    inner_rect: Option<egui::Rect>,
+    maximized: bool,
+    fullscreen: bool,
+    minimized: bool,
+) -> Option<Vec2> {
+    if maximized || fullscreen || minimized {
+        return None;
+    }
+    let r = inner_rect?;
+    if r.width() <= 1.0 || r.height() <= 1.0 {
+        return None;
+    }
+    if r.width() < 436.0 || r.height() < 336.0 {
+        Some(Vec2::new(r.width().max(480.0), r.height().max(380.0)))
+    } else {
+        None
+    }
+}
+
 fn silicone_nav_item(
     ui: &mut Ui,
     current: &mut NavTab,
@@ -9958,6 +10024,43 @@ mod tests {
         );
         assert!(secondary_action.inner_size.is_some());
         assert_eq!(secondary_action.outer_position, None);
+
+        assert_eq!(
+            compute_min_viewport_recovery(
+                Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(600.0, 48.0))),
+                false,
+                false,
+                false
+            ),
+            Some(Vec2::new(600.0, 380.0))
+        );
+        assert_eq!(
+            compute_min_viewport_recovery(
+                Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(300.0, 600.0))),
+                false,
+                false,
+                false
+            ),
+            Some(Vec2::new(480.0, 600.0))
+        );
+        assert_eq!(
+            compute_min_viewport_recovery(
+                Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            compute_min_viewport_recovery(
+                Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(600.0, 48.0))),
+                false,
+                false,
+                true
+            ),
+            None
+        );
     }
 
     #[test]

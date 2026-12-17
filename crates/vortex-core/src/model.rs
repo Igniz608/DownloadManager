@@ -789,6 +789,8 @@ pub struct AppSettings {
     pub torrent_port_start: u16,
     pub theme: ThemeConfig,
     pub custom_themes: Vec<ThemeConfig>,
+    #[serde(default)]
+    pub last_synced_extension_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -822,6 +824,7 @@ impl Default for AppSettings {
             torrent_port_start: 42069,
             theme: ThemeConfig::obsidian(),
             custom_themes: Vec::new(),
+            last_synced_extension_version: None,
         }
     }
 }

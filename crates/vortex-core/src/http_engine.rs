@@ -23,9 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
-const REQUEST_TIMEOUT_SECS: u64 = 20;
-const HEAD_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
-const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_TIMEOUT_SECS: u64 = 45;
+const HEAD_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 const SEGMENT_WRITE_BUF_CAP: usize = 1024 * 1024;
 const SINGLE_WRITE_BUF_CAP: usize = 1024 * 1024;
 const SEGMENT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
@@ -393,6 +393,309 @@ fn shared_dns_resolver() -> Arc<SmartDnsResolver> {
         .clone()
 }
 
+fn parse_winhttp_proxy_list(raw: &str) -> Option<url::Url> {
+    for entry in raw.split([';', ' ', '\t', '\r', '\n']) {
+        let token = entry.trim();
+        if token.is_empty()
+            || token.eq_ignore_ascii_case("DIRECT")
+            || token.eq_ignore_ascii_case("PROXY")
+            || token.eq_ignore_ascii_case("SOCKS")
+        {
+            continue;
+        }
+        let addr = token
+            .split_once('=')
+            .map(|(_, rhs)| rhs.trim())
+            .unwrap_or(token);
+        if addr.is_empty() || addr.eq_ignore_ascii_case("DIRECT") {
+            continue;
+        }
+        let candidate = if addr.contains("://") {
+            addr.to_string()
+        } else if token.to_ascii_lowercase().starts_with("socks=") {
+            format!("socks5://{addr}")
+        } else {
+            format!("http://{addr}")
+        };
+        if let Ok(parsed) = url::Url::parse(&candidate) {
+            if parsed.host_str().is_some() {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+pub fn format_reqwest_error(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let host = e
+        .url()
+        .and_then(|u| u.host_str())
+        .unwrap_or("servidor remoto");
+    let mut chain = Vec::new();
+    let mut cur: Option<&dyn std::error::Error> = e.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && !chain.iter().any(|m: &String| m == &msg) {
+            chain.push(msg);
+        }
+        cur = src.source();
+    }
+    let detail = if e.is_timeout() {
+        if chain.is_empty() {
+            "tempo limite esgotado".to_string()
+        } else {
+            format!("timeout ({})", chain.join(": "))
+        }
+    } else if !chain.is_empty() {
+        chain.join(": ")
+    } else if let Some(st) = e.status() {
+        format!("HTTP {st}")
+    } else {
+        "falha de conexão".to_string()
+    };
+    format!("Erro de conexão com {host}: {detail}")
+}
+
+#[cfg(windows)]
+mod win_pac {
+    use super::*;
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct WinHttpCurrentUserIeProxyConfig {
+        fAutoDetect: i32,
+        lpszAutoConfigUrl: *mut u16,
+        lpszProxy: *mut u16,
+        lpszProxyBypass: *mut u16,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct WinHttpAutoProxyOptions {
+        dwFlags: u32,
+        dwAutoDetectFlags: u32,
+        lpszAutoConfigUrl: *const u16,
+        lpvReserved: *mut c_void,
+        dwReserved: u32,
+        fAutoLogonIfChallenged: i32,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct WinHttpProxyInfo {
+        dwAccessType: u32,
+        lpszProxy: *mut u16,
+        lpszProxyBypass: *mut u16,
+    }
+
+    #[link(name = "winhttp")]
+    unsafe extern "system" {
+        fn WinHttpOpen(
+            pszAgentW: *const u16,
+            dwAccessType: u32,
+            pszProxyW: *const u16,
+            pszProxyBypassW: *const u16,
+            dwFlags: u32,
+        ) -> *mut c_void;
+        fn WinHttpCloseHandle(hInternet: *mut c_void) -> i32;
+        fn WinHttpGetIEProxyConfigForCurrentUser(
+            pProxyConfig: *mut WinHttpCurrentUserIeProxyConfig,
+        ) -> i32;
+        fn WinHttpGetProxyForUrl(
+            hSession: *mut c_void,
+            lpcwszUrl: *const u16,
+            pAutoProxyOptions: *const WinHttpAutoProxyOptions,
+            pProxyInfo: *mut WinHttpProxyInfo,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalFree(hMem: *mut c_void) -> *mut c_void;
+    }
+
+    unsafe fn utf16_ptr_to_string(ptr: *mut u16) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        Some(String::from_utf16_lossy(slice))
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn has_pac_or_wpad() -> bool {
+        let mut cfg = WinHttpCurrentUserIeProxyConfig {
+            fAutoDetect: 0,
+            lpszAutoConfigUrl: core::ptr::null_mut(),
+            lpszProxy: core::ptr::null_mut(),
+            lpszProxyBypass: core::ptr::null_mut(),
+        };
+        let ok = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&raw mut cfg) } != 0;
+        if !ok {
+            return false;
+        }
+        let has_pac = (cfg.fAutoDetect != 0 || !cfg.lpszAutoConfigUrl.is_null())
+            && cfg.lpszProxy.is_null();
+        unsafe {
+            if !cfg.lpszAutoConfigUrl.is_null() {
+                GlobalFree(cfg.lpszAutoConfigUrl.cast());
+            }
+            if !cfg.lpszProxy.is_null() {
+                GlobalFree(cfg.lpszProxy.cast());
+            }
+            if !cfg.lpszProxyBypass.is_null() {
+                GlobalFree(cfg.lpszProxyBypass.cast());
+            }
+        }
+        has_pac
+    }
+
+    struct CachedPacEntry {
+        proxy: Option<url::Url>,
+        expires_at: Instant,
+    }
+
+    pub(super) fn resolve_pac_proxy(target: &url::Url) -> Option<url::Url> {
+        let host = target.host_str()?.to_ascii_lowercase();
+        if host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" {
+            return None;
+        }
+        static PAC_CACHE: OnceLock<RwLock<HashMap<String, CachedPacEntry>>> = OnceLock::new();
+        let cache = PAC_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let now = Instant::now();
+        {
+            let guard = cache.read();
+            if let Some(entry) = guard.get(&host) {
+                if entry.expires_at > now {
+                    return entry.proxy.clone();
+                }
+            }
+        }
+
+        let resolved = resolve_pac_uncached(target);
+        let mut guard = cache.write();
+        if guard.len() >= 128 {
+            guard.retain(|_, v| v.expires_at > now);
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            host,
+            CachedPacEntry {
+                proxy: resolved.clone(),
+                expires_at: now + Duration::from_secs(60),
+            },
+        );
+        resolved
+    }
+
+    fn resolve_pac_uncached(target: &url::Url) -> Option<url::Url> {
+        let mut cfg = WinHttpCurrentUserIeProxyConfig {
+            fAutoDetect: 0,
+            lpszAutoConfigUrl: core::ptr::null_mut(),
+            lpszProxy: core::ptr::null_mut(),
+            lpszProxyBypass: core::ptr::null_mut(),
+        };
+        if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&raw mut cfg) } == 0 {
+            return None;
+        }
+        let auto_detect = cfg.fAutoDetect != 0;
+        let auto_url = unsafe { utf16_ptr_to_string(cfg.lpszAutoConfigUrl) };
+        let has_static = !cfg.lpszProxy.is_null();
+        unsafe {
+            if !cfg.lpszAutoConfigUrl.is_null() {
+                GlobalFree(cfg.lpszAutoConfigUrl.cast());
+            }
+            if !cfg.lpszProxy.is_null() {
+                GlobalFree(cfg.lpszProxy.cast());
+            }
+            if !cfg.lpszProxyBypass.is_null() {
+                GlobalFree(cfg.lpszProxyBypass.cast());
+            }
+        }
+        if has_static || (!auto_detect && auto_url.is_none()) {
+            return None;
+        }
+
+        const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
+        const WINHTTP_AUTOPROXY_AUTO_DETECT: u32 = 0x0000_0001;
+        const WINHTTP_AUTOPROXY_CONFIG_URL: u32 = 0x0000_0002;
+        const WINHTTP_AUTO_DETECT_TYPE_DHCP: u32 = 0x0000_0001;
+        const WINHTTP_AUTO_DETECT_TYPE_DNS_A: u32 = 0x0000_0002;
+        const WINHTTP_ACCESS_TYPE_NAMED_PROXY: u32 = 3;
+
+        let agent_w = to_wide("VortexDL");
+        let session = unsafe {
+            WinHttpOpen(
+                agent_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+            )
+        };
+        if session.is_null() {
+            return None;
+        }
+
+        let mut flags = 0u32;
+        let mut detect_flags = 0u32;
+        if auto_detect {
+            flags |= WINHTTP_AUTOPROXY_AUTO_DETECT;
+            detect_flags = WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
+        }
+        let auto_url_w = auto_url.as_deref().map(to_wide);
+        if auto_url_w.is_some() {
+            flags |= WINHTTP_AUTOPROXY_CONFIG_URL;
+        }
+
+        let opts = WinHttpAutoProxyOptions {
+            dwFlags: flags,
+            dwAutoDetectFlags: detect_flags,
+            lpszAutoConfigUrl: auto_url_w
+                .as_ref()
+                .map_or(core::ptr::null(), |v| v.as_ptr()),
+            lpvReserved: core::ptr::null_mut(),
+            dwReserved: 0,
+            fAutoLogonIfChallenged: 1,
+        };
+        let mut info = WinHttpProxyInfo {
+            dwAccessType: 0,
+            lpszProxy: core::ptr::null_mut(),
+            lpszProxyBypass: core::ptr::null_mut(),
+        };
+        let target_w = to_wide(target.as_str());
+        let ok = unsafe {
+            WinHttpGetProxyForUrl(session, target_w.as_ptr(), &raw const opts, &raw mut info)
+        } != 0;
+        let proxy_str = if ok && info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY {
+            unsafe { utf16_ptr_to_string(info.lpszProxy) }
+        } else {
+            None
+        };
+        unsafe {
+            if !info.lpszProxy.is_null() {
+                GlobalFree(info.lpszProxy.cast());
+            }
+            if !info.lpszProxyBypass.is_null() {
+                GlobalFree(info.lpszProxyBypass.cast());
+            }
+            WinHttpCloseHandle(session);
+        }
+        proxy_str.and_then(|s| parse_winhttp_proxy_list(&s))
+    }
+}
+
 pub fn build_http_client() -> Result<Client> {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(
@@ -401,18 +704,26 @@ pub fn build_http_client() -> Result<Client> {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         ),
     );
-    Ok(Client::builder()
+    let mut builder = Client::builder()
         .default_headers(default_headers)
         .http1_only()
         .dns_resolver(shared_dns_resolver())
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(25))
         .read_timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(15))
         .pool_max_idle_per_host(32)
         .pool_idle_timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()?)
+        .redirect(reqwest::redirect::Policy::limited(10));
+
+    #[cfg(windows)]
+    if win_pac::has_pac_or_wpad() {
+        builder = builder.proxy(reqwest::Proxy::custom(|url| {
+            win_pac::resolve_pac_proxy(url)
+        }));
+    }
+
+    Ok(builder.build()?)
 }
 
 pub fn apply_custom_headers(
@@ -690,6 +1001,9 @@ async fn probe_url_with_stream(
             }
             Ok(Err(e)) => {
                 probe_attempt += 1;
+                if use_range_probe {
+                    use_range_probe = false;
+                }
                 if probe_attempt < 3 {
                     let delay = compute_retry_delay(None, None, probe_attempt, 0);
                     if !sleep_probe_or_cancel(cancel, delay).await {
@@ -703,7 +1017,7 @@ async fn probe_url_with_stream(
                         initial_response: None,
                     });
                 }
-                return Err(e.into());
+                return Err(anyhow!("{}", format_reqwest_error(&e)));
             }
             Err(_) => {
                 if let Some(hf) = head_fallback {
@@ -4384,5 +4698,38 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_winhttp_proxy_lists_and_formats_reqwest_errors_cleanly() {
+        assert_eq!(parse_winhttp_proxy_list("DIRECT"), None);
+        assert_eq!(parse_winhttp_proxy_list(""), None);
+        assert_eq!(
+            parse_winhttp_proxy_list("PROXY 10.20.30.40:3128; DIRECT").as_ref().map(|u| u.as_str()),
+            Some("http://10.20.30.40:3128/")
+        );
+        assert_eq!(
+            parse_winhttp_proxy_list("http=proxy.gov.br:8080;https=proxy.gov.br:8443")
+                .as_ref()
+                .map(|u| u.as_str()),
+            Some("http://proxy.gov.br:8080/")
+        );
+        assert_eq!(
+            parse_winhttp_proxy_list("192.168.100.1:8080").as_ref().map(|u| u.as_str()),
+            Some("http://192.168.100.1:8080/")
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt.block_on(async {
+            let client = build_http_client().unwrap();
+            client
+                .get("http://127.0.0.1:1/download/ag1.eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_VERY_LONG_TOKEN_SHOULD_NOT_APPEAR")
+                .send()
+                .await
+                .unwrap_err()
+        });
+        let formatted = format_reqwest_error(&err);
+        assert!(formatted.contains("127.0.0.1"));
+        assert!(!formatted.contains("VERY_LONG_TOKEN_SHOULD_NOT_APPEAR"));
     }
 }

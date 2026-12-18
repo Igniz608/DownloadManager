@@ -202,6 +202,8 @@ object AndroidMediaEngine {
         rawUrl: String,
         saveDir: String,
         filenameHint: String? = null,
+        quality: MediaQuality = MediaQuality.BEST,
+        replaceExisting: Boolean = false,
     ): String {
         val appCtx = context.applicationContext
         val cleanUrl = extractFirstUrl(rawUrl)
@@ -239,8 +241,17 @@ object AndroidMediaEngine {
                 }
 
                 val request = YoutubeDLRequest(cleanUrl).apply {
-                    addOption("-f", "bv*+ba/b")
-                    addOption("--merge-output-format", "mp4")
+                    if (quality.audioOnly) {
+                        addOption("-f", quality.formatSpec)
+                        addOption("-x")
+                        addOption("--audio-format", "mp3")
+                    } else {
+                        addOption("-f", quality.formatSpec)
+                        addOption("--merge-output-format", "mp4")
+                    }
+                    if (replaceExisting) {
+                        addOption("--force-overwrites")
+                    }
                     addOption("--no-playlist")
                     addOption("--newline")
                     addOption("-o", outputTemplate)

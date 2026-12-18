@@ -102,7 +102,15 @@ fn select_release_assets(
             download_url: a.browser_download_url.clone(),
             size_bytes: a.size,
         };
-        if lower.ends_with(".exe")
+        if cfg!(target_os = "linux") {
+            if lower.ends_with(".appimage") || lower.ends_with(".deb") {
+                if installer.is_none() || lower.ends_with(".appimage") {
+                    installer = Some(info);
+                }
+            } else if lower.contains("linux") && (lower.ends_with(".tar.gz") || lower.ends_with(".zip")) {
+                portable = Some(info);
+            }
+        } else if lower.ends_with(".exe")
             && (lower.contains("setup") || lower.contains("vortexdl") || installer.is_none())
         {
             if installer.is_none() || lower.contains("setup") {

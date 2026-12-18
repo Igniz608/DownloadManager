@@ -700,6 +700,72 @@ pub fn detect_installed_browsers() -> Vec<DetectedBrowser> {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let path_var = std::env::var_os("PATH");
+        let find_linux_bin = |names: &[&str]| -> Option<PathBuf> {
+            if let Some(ref pv) = path_var {
+                for dir in std::env::split_paths(pv) {
+                    for name in names {
+                        let c = dir.join(name);
+                        if c.is_file() {
+                            return Some(c);
+                        }
+                    }
+                }
+            }
+            let extra_dirs = [
+                Some(PathBuf::from("/usr/bin")),
+                Some(PathBuf::from("/usr/local/bin")),
+                Some(PathBuf::from("/snap/bin")),
+                home.as_ref().map(|h| h.join(".local/bin")),
+                home.as_ref().map(|h| h.join(".local/share/flatpak/exports/bin")),
+                Some(PathBuf::from("/var/lib/flatpak/exports/bin")),
+            ];
+            for dir in extra_dirs.into_iter().flatten() {
+                for name in names {
+                    let c = dir.join(name);
+                    if c.is_file() {
+                        return Some(c);
+                    }
+                }
+            }
+            None
+        };
+
+        let specs: &[(BrowserKind, &[&str])] = &[
+            (
+                BrowserKind::Chrome,
+                &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "com.google.Chrome", "org.chromium.Chromium"],
+            ),
+            (
+                BrowserKind::Edge,
+                &["microsoft-edge", "microsoft-edge-stable", "com.microsoft.Edge"],
+            ),
+            (
+                BrowserKind::Brave,
+                &["brave-browser", "brave", "com.brave.Browser"],
+            ),
+            (
+                BrowserKind::Vivaldi,
+                &["vivaldi", "vivaldi-stable"],
+            ),
+            (
+                BrowserKind::Opera,
+                &["opera", "com.opera.Opera"],
+            ),
+            (
+                BrowserKind::Firefox,
+                &["firefox", "zen-browser", "zen", "floorp", "librewolf", "waterfox", "org.mozilla.firefox", "app.zen_browser.zen"],
+            ),
+        ];
+        for &(kind, bins) in specs {
+            if let Some(exe_path) = find_linux_bin(bins) {
+                found.push(DetectedBrowser { kind, exe_path });
+            }
+        }
+    }
     found
 }
 
@@ -1024,7 +1090,62 @@ pub fn register_browser_native_host_for(
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let config_home = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            let chromium_json = std::fs::read(&chromium_manifest_path).ok();
+            let firefox_json = std::fs::read(&firefox_manifest_path).ok();
+
+            for kind in selected {
+                if kind == BrowserKind::Firefox {
+                    if let Some(ref bytes) = firefox_json {
+                        let mut ok_any = false;
+                        for dir in [
+                            home.join(".mozilla/native-messaging-hosts"),
+                            home.join(".zen/native-messaging-hosts"),
+                        ] {
+                            if std::fs::create_dir_all(&dir).is_ok()
+                                && std::fs::write(dir.join("com.vortexdl.host.json"), bytes).is_ok()
+                            {
+                                ok_any = true;
+                            }
+                        }
+                        if ok_any {
+                            registered.push(kind.display_name().to_string());
+                        }
+                    }
+                } else if let Some(ref bytes) = chromium_json {
+                    let target_dirs: &[&str] = match kind {
+                        BrowserKind::Chrome => &[
+                            "google-chrome/NativeMessagingHosts",
+                            "chromium/NativeMessagingHosts",
+                        ],
+                        BrowserKind::Edge => &["microsoft-edge/NativeMessagingHosts"],
+                        BrowserKind::Brave => &["BraveSoftware/Brave-Browser/NativeMessagingHosts"],
+                        BrowserKind::Vivaldi => &["vivaldi/NativeMessagingHosts"],
+                        BrowserKind::Opera => &["opera/NativeMessagingHosts"],
+                        BrowserKind::Firefox => &[],
+                    };
+                    let mut ok_any = false;
+                    for rel in target_dirs {
+                        let dir = config_home.join(rel);
+                        if std::fs::create_dir_all(&dir).is_ok()
+                            && std::fs::write(dir.join("com.vortexdl.host.json"), bytes).is_ok()
+                        {
+                            ok_any = true;
+                        }
+                    }
+                    if ok_any {
+                        registered.push(kind.display_name().to_string());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (&chromium_manifest_path, &firefox_manifest_path, &selected);
     }
@@ -1092,7 +1213,62 @@ pub fn sync_registered_browser_extensions(gui_exe: &Path) -> Result<Vec<String>>
             .unwrap_or_else(|| PathBuf::from("vortex-native-host.exe"));
         register_browser_native_host_for(&host_exe, None, Some(&active_browsers))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return Ok(Vec::new());
+        };
+        let config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let mut active_browsers = Vec::new();
+        let checks: &[(BrowserKind, &[PathBuf])] = &[
+            (
+                BrowserKind::Chrome,
+                &[
+                    config_home.join("google-chrome/NativeMessagingHosts/com.vortexdl.host.json"),
+                    config_home.join("chromium/NativeMessagingHosts/com.vortexdl.host.json"),
+                ],
+            ),
+            (
+                BrowserKind::Edge,
+                &[config_home.join("microsoft-edge/NativeMessagingHosts/com.vortexdl.host.json")],
+            ),
+            (
+                BrowserKind::Brave,
+                &[config_home.join("BraveSoftware/Brave-Browser/NativeMessagingHosts/com.vortexdl.host.json")],
+            ),
+            (
+                BrowserKind::Vivaldi,
+                &[config_home.join("vivaldi/NativeMessagingHosts/com.vortexdl.host.json")],
+            ),
+            (
+                BrowserKind::Opera,
+                &[config_home.join("opera/NativeMessagingHosts/com.vortexdl.host.json")],
+            ),
+            (
+                BrowserKind::Firefox,
+                &[
+                    home.join(".mozilla/native-messaging-hosts/com.vortexdl.host.json"),
+                    home.join(".zen/native-messaging-hosts/com.vortexdl.host.json"),
+                ],
+            ),
+        ];
+        for (kind, paths) in checks {
+            if paths.iter().any(|p| p.is_file()) {
+                active_browsers.push(*kind);
+            }
+        }
+        if active_browsers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let host_exe = gui_exe
+            .parent()
+            .map(|p| p.join("vortex-native-host"))
+            .unwrap_or_else(|| PathBuf::from("vortex-native-host"));
+        register_browser_native_host_for(&host_exe, None, Some(&active_browsers))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = gui_exe;
         Ok(Vec::new())
@@ -1121,9 +1297,33 @@ pub fn unregister_browser_integration() {
         ));
         let _ = hkcu.delete_subkey_all(r"Software\Classes\magnet");
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let config_home = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            let data_home = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/share"));
+            for path in [
+                config_home.join("google-chrome/NativeMessagingHosts/com.vortexdl.host.json"),
+                config_home.join("chromium/NativeMessagingHosts/com.vortexdl.host.json"),
+                config_home.join("microsoft-edge/NativeMessagingHosts/com.vortexdl.host.json"),
+                config_home.join("BraveSoftware/Brave-Browser/NativeMessagingHosts/com.vortexdl.host.json"),
+                config_home.join("vivaldi/NativeMessagingHosts/com.vortexdl.host.json"),
+                config_home.join("opera/NativeMessagingHosts/com.vortexdl.host.json"),
+                home.join(".mozilla/native-messaging-hosts/com.vortexdl.host.json"),
+                home.join(".zen/native-messaging-hosts/com.vortexdl.host.json"),
+                data_home.join("applications/vortexdl.desktop"),
+            ] {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 }
 
-/// Registers VortexDL as the Windows HKCU `magnet:` URL protocol handler.
+/// Registers VortexDL as the `magnet:` URL protocol handler.
 pub fn register_magnet_protocol_handler(gui_exe: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -1139,7 +1339,37 @@ pub fn register_magnet_protocol_handler(gui_exe: &Path) -> Result<()> {
         let (cmd_key, _) = hkcu.create_subkey(r"Software\Classes\magnet\shell\open\command")?;
         cmd_key.set_value("", &format!("\"{exe_str}\" \"%1\""))?;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let data_home = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/share"));
+            let apps_dir = data_home.join("applications");
+            std::fs::create_dir_all(&apps_dir)?;
+            let desktop_path = apps_dir.join("vortexdl.desktop");
+            let exe_str = gui_exe.to_string_lossy();
+            let content = format!(
+                "[Desktop Entry]\n\
+                 Type=Application\n\
+                 Name=VortexDL\n\
+                 Comment=Download Manager & Media Capture\n\
+                 Exec=\"{exe_str}\" %u\n\
+                 Icon=vortexdl\n\
+                 Terminal=false\n\
+                 Categories=Network;FileTransfer;\n\
+                 MimeType=x-scheme-handler/magnet;application/x-bittorrent;\n"
+            );
+            std::fs::write(&desktop_path, content)?;
+            let _ = std::process::Command::new("xdg-mime")
+                .args(["default", "vortexdl.desktop", "x-scheme-handler/magnet"])
+                .status();
+            let _ = std::process::Command::new("xdg-mime")
+                .args(["default", "vortexdl.desktop", "application/x-bittorrent"])
+                .status();
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = gui_exe;
     }
@@ -1159,7 +1389,19 @@ pub fn is_magnet_protocol_registered(gui_exe: &Path) -> bool {
         let expected_exe = gui_exe.to_string_lossy().to_ascii_lowercase();
         val.to_ascii_lowercase().contains(&expected_exe)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return false;
+        };
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"));
+        let desktop_path = data_home.join("applications/vortexdl.desktop");
+        std::fs::read_to_string(desktop_path)
+            .is_ok_and(|raw| raw.contains(&*gui_exe.to_string_lossy()))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = gui_exe;
         false

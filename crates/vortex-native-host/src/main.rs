@@ -103,7 +103,11 @@ fn ensure_gui_running(port: u16) -> bool {
 
     if let Ok(cur_exe) = std::env::current_exe() {
         if let Some(dir) = cur_exe.parent() {
-            let gui = dir.join("vortex-gui.exe");
+            let gui = dir.join(if cfg!(windows) {
+                "vortex-gui.exe"
+            } else {
+                "vortex-gui"
+            });
             if gui.exists() {
                 #[cfg(windows)]
                 clear_std_handle_inheritance();
@@ -227,10 +231,15 @@ fn find_in_path(names: &[&str]) -> Option<std::path::PathBuf> {
 }
 
 fn find_yt_dlp() -> Option<std::path::PathBuf> {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let settings_path = std::path::PathBuf::from(appdata)
-            .join("VortexDL")
-            .join("settings.json");
+    let config_dir = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+    };
+    if let Some(cfg_base) = config_dir {
+        let settings_path = cfg_base.join("VortexDL").join("settings.json");
         if let Ok(raw) = std::fs::read_to_string(&settings_path) {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                 if let Some(p) = val.get("yt_dlp_path").and_then(|v| v.as_str()) {
@@ -243,8 +252,15 @@ fn find_yt_dlp() -> Option<std::path::PathBuf> {
         }
     }
 
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let managed = std::path::PathBuf::from(local)
+    let local_dir = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
+    };
+    if let Some(local) = local_dir {
+        let managed = local
             .join("VortexDL")
             .join("bin")
             .join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });

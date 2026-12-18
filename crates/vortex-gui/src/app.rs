@@ -5883,11 +5883,17 @@ impl VortexApp {
                                     theme,
                                 )
                                 .changed();
-                                if styled_button(ui, "Selecionar .exe", theme).clicked() {
-                                    if let Some(p) = rfd::FileDialog::new()
-                                        .add_filter("Executável", &["exe", "bat", "cmd"])
-                                        .pick_file()
-                                    {
+                                let pick_label = if cfg!(windows) {
+                                    "Selecionar .exe"
+                                } else {
+                                    "Selecionar binário"
+                                };
+                                if styled_button(ui, pick_label, theme).clicked() {
+                                    let mut dialog = rfd::FileDialog::new();
+                                    if cfg!(windows) {
+                                        dialog = dialog.add_filter("Executável", &["exe", "bat", "cmd"]);
+                                    }
+                                    if let Some(p) = dialog.pick_file() {
                                         prof.executable = p.to_string_lossy().to_string();
                                         prof.detected = true;
                                         ext_changed = true;
@@ -6295,10 +6301,15 @@ impl VortexApp {
 
                 ui.horizontal_wrapped(|ui| {
                     if accent_button(ui, "Integrar Selecionados", theme).clicked() {
+                        let host_name = if cfg!(windows) {
+                            "vortex-native-host.exe"
+                        } else {
+                            "vortex-native-host"
+                        };
                         let host_exe = gui_exe
                             .parent()
-                            .map(|d| d.join("vortex-native-host.exe"))
-                            .unwrap_or_else(|| PathBuf::from("vortex-native-host.exe"));
+                            .map(|d| d.join(host_name))
+                            .unwrap_or_else(|| PathBuf::from(host_name));
 
                         let id_opt = if self.chrome_ext_id_input.trim().is_empty() {
                             None
@@ -6390,10 +6401,15 @@ impl VortexApp {
                     }
 
                     if styled_button(ui, "Registrar Native Host", theme).clicked() {
+                        let host_name = if cfg!(windows) {
+                            "vortex-native-host.exe"
+                        } else {
+                            "vortex-native-host"
+                        };
                         let host_exe = gui_exe
                             .parent()
-                            .map(|d| d.join("vortex-native-host.exe"))
-                            .unwrap_or_else(|| PathBuf::from("vortex-native-host.exe"));
+                            .map(|d| d.join(host_name))
+                            .unwrap_or_else(|| PathBuf::from(host_name));
                         let id_opt = if self.chrome_ext_id_input.trim().is_empty() {
                             None
                         } else {

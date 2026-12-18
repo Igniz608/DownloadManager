@@ -77,33 +77,40 @@ pub fn make_tray_icon(badge: TrayBadgeStatus) -> Option<Icon> {
 }
 
 fn build_tray_icon() -> Option<TrayControls> {
-    let icon = make_tray_icon(TrayBadgeStatus::Idle)?;
-    let menu = Menu::new();
-    let show_item = MenuItem::new("Abrir VortexDL", true, None);
-    let pause_item = MenuItem::new("Pausar Tudo", true, None);
-    let resume_item = MenuItem::new("Retomar Tudo", true, None);
-    let quit_item = MenuItem::new("Sair", true, None);
+    #[cfg(not(windows))]
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let icon = make_tray_icon(TrayBadgeStatus::Idle)?;
+        let menu = Menu::new();
+        let show_item = MenuItem::new("Abrir VortexDL", true, None);
+        let pause_item = MenuItem::new("Pausar Tudo", true, None);
+        let resume_item = MenuItem::new("Retomar Tudo", true, None);
+        let quit_item = MenuItem::new("Sair", true, None);
 
-    let show_id = show_item.id().clone();
-    let pause_all_id = pause_item.id().clone();
-    let resume_all_id = resume_item.id().clone();
-    let quit_id = quit_item.id().clone();
+        let show_id = show_item.id().clone();
+        let pause_all_id = pause_item.id().clone();
+        let resume_all_id = resume_item.id().clone();
+        let quit_id = quit_item.id().clone();
 
-    let _ = menu.append_items(&[&show_item, &pause_item, &resume_item, &quit_item]);
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("VortexDL — Download Manager")
-        .with_icon(icon)
-        .build()
-        .ok()?;
+        let _ = menu.append_items(&[&show_item, &pause_item, &resume_item, &quit_item]);
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip("VortexDL — Download Manager")
+            .with_icon(icon)
+            .build()
+            .ok()?;
 
-    Some(TrayControls {
-        tray,
-        show_id,
-        pause_all_id,
-        resume_all_id,
-        quit_id,
-    })
+        Some(TrayControls {
+            tray,
+            show_id,
+            pause_all_id,
+            resume_all_id,
+            quit_id,
+        })
+    }
 }
 
 fn forward_arg_to_running_instance(port: u16, arg: &str) -> bool {
@@ -151,11 +158,13 @@ fn handle_setup_cli_flags(cli_args: &[String]) -> (bool, Option<NavTab>, Option<
     let mut initial_tab: Option<NavTab> = None;
     let mut ext_status: Option<String> = None;
 
-    let gui_exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("vortex-gui.exe"));
+    let gui_name = if cfg!(windows) { "vortex-gui.exe" } else { "vortex-gui" };
+    let host_name = if cfg!(windows) { "vortex-native-host.exe" } else { "vortex-native-host" };
+    let gui_exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from(gui_name));
     let host_exe = gui_exe
         .parent()
-        .map(|d| d.join("vortex-native-host.exe"))
-        .unwrap_or_else(|| std::path::PathBuf::from("vortex-native-host.exe"));
+        .map(|d| d.join(host_name))
+        .unwrap_or_else(|| std::path::PathBuf::from(host_name));
 
     let mut did_setup_action = false;
     let mut messages: Vec<String> = Vec::new();

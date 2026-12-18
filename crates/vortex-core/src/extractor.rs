@@ -119,87 +119,146 @@ pub(crate) fn find_windows_tar() -> Option<String> {
 pub fn detect_default_extractors(existing: &[ExtractorProfile]) -> Vec<ExtractorProfile> {
     let mut profiles = Vec::new();
 
-    let nanazip_path = find_nanazip();
-    profiles.push(ExtractorProfile {
-        id: "nanazip".into(),
-        name: "NanaZip".into(),
-        kind: ExtractorKind::NanaZip,
-        executable: nanazip_path
-            .clone()
-            .unwrap_or_else(|| "NanaZipC.exe".into()),
-        args_template: "x -y -o\"{dest}\" \"{archive}\"".into(),
-        password_arg_template: Some("-p{password}".into()),
-        silent: true,
-        detected: nanazip_path.is_some(),
-        detected_path: nanazip_path,
-        supported_extensions: all_archive_exts(),
-        enabled: true,
-    });
+    #[cfg(windows)]
+    {
+        let nanazip_path = find_nanazip();
+        profiles.push(ExtractorProfile {
+            id: "nanazip".into(),
+            name: "NanaZip".into(),
+            kind: ExtractorKind::NanaZip,
+            executable: nanazip_path
+                .clone()
+                .unwrap_or_else(|| "NanaZipC.exe".into()),
+            args_template: "x -y -o\"{dest}\" \"{archive}\"".into(),
+            password_arg_template: Some("-p{password}".into()),
+            silent: true,
+            detected: nanazip_path.is_some(),
+            detected_path: nanazip_path,
+            supported_extensions: all_archive_exts(),
+            enabled: true,
+        });
 
-    let sevenzip_path = find_sevenzip();
-    profiles.push(ExtractorProfile {
-        id: "7zip".into(),
-        name: "7-Zip".into(),
-        kind: ExtractorKind::SevenZip,
-        executable: sevenzip_path.clone().unwrap_or_else(|| "7z.exe".into()),
-        args_template: "x -y -o\"{dest}\" \"{archive}\"".into(),
-        password_arg_template: Some("-p{password}".into()),
-        silent: true,
-        detected: sevenzip_path.is_some(),
-        detected_path: sevenzip_path,
-        supported_extensions: all_archive_exts(),
-        enabled: true,
-    });
+        let sevenzip_path = find_sevenzip();
+        profiles.push(ExtractorProfile {
+            id: "7zip".into(),
+            name: "7-Zip".into(),
+            kind: ExtractorKind::SevenZip,
+            executable: sevenzip_path.clone().unwrap_or_else(|| "7z.exe".into()),
+            args_template: "x -y -o\"{dest}\" \"{archive}\"".into(),
+            password_arg_template: Some("-p{password}".into()),
+            silent: true,
+            detected: sevenzip_path.is_some(),
+            detected_path: sevenzip_path,
+            supported_extensions: all_archive_exts(),
+            enabled: true,
+        });
 
-    let winrar_path = find_winrar();
-    profiles.push(ExtractorProfile {
-        id: "winrar".into(),
-        name: "WinRAR".into(),
-        kind: ExtractorKind::WinRar,
-        executable: winrar_path.clone().unwrap_or_else(|| "WinRAR.exe".into()),
-        args_template: "x -y -ibck \"{archive}\" \"{dest}\\\"".into(),
-        password_arg_template: Some("-p{password}".into()),
-        silent: true,
-        detected: winrar_path.is_some(),
-        detected_path: winrar_path,
-        supported_extensions: all_archive_exts(),
-        enabled: true,
-    });
+        let winrar_path = find_winrar();
+        profiles.push(ExtractorProfile {
+            id: "winrar".into(),
+            name: "WinRAR".into(),
+            kind: ExtractorKind::WinRar,
+            executable: winrar_path.clone().unwrap_or_else(|| "WinRAR.exe".into()),
+            args_template: "x -y -ibck \"{archive}\" \"{dest}\\\"".into(),
+            password_arg_template: Some("-p{password}".into()),
+            silent: true,
+            detected: winrar_path.is_some(),
+            detected_path: winrar_path,
+            supported_extensions: all_archive_exts(),
+            enabled: true,
+        });
 
-    let peazip_path = find_peazip();
-    profiles.push(ExtractorProfile {
-        id: "peazip".into(),
-        name: "PeaZip".into(),
-        kind: ExtractorKind::PeaZip,
-        executable: peazip_path.clone().unwrap_or_else(|| "peazip.exe".into()),
-        args_template: "-ext2here \"{archive}\"".into(),
-        password_arg_template: None,
-        silent: true,
-        detected: peazip_path.is_some(),
-        detected_path: peazip_path,
-        supported_extensions: all_archive_exts(),
-        enabled: true,
-    });
+        let peazip_path = find_peazip();
+        profiles.push(ExtractorProfile {
+            id: "peazip".into(),
+            name: "PeaZip".into(),
+            kind: ExtractorKind::PeaZip,
+            executable: peazip_path.clone().unwrap_or_else(|| "peazip.exe".into()),
+            args_template: "-ext2here \"{archive}\"".into(),
+            password_arg_template: None,
+            silent: true,
+            detected: peazip_path.is_some(),
+            detected_path: peazip_path,
+            supported_extensions: all_archive_exts(),
+            enabled: true,
+        });
 
-    let win_tar = find_windows_tar();
-    profiles.push(ExtractorProfile {
-        id: "windows_native".into(),
-        name: "Windows Nativo (tar.exe / PowerShell)".into(),
-        kind: ExtractorKind::WindowsNative,
-        executable: win_tar.clone().unwrap_or_else(|| "tar.exe".into()),
-        args_template: "-xf \"{archive}\" -C \"{dest}\"".into(),
-        password_arg_template: None,
-        silent: true,
-        detected: true,
-        detected_path: win_tar.or_else(|| Some("PowerShell Expand-Archive".into())),
-        supported_extensions: vec![
-            "zip", "rar", "7z", "tar", "gz", "tgz", "xz", "bz2", "zst", "cab",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect(),
-        enabled: true,
-    });
+        let win_tar = find_windows_tar();
+        profiles.push(ExtractorProfile {
+            id: "windows_native".into(),
+            name: "Windows Nativo (tar.exe / PowerShell)".into(),
+            kind: ExtractorKind::WindowsNative,
+            executable: win_tar.clone().unwrap_or_else(|| "tar.exe".into()),
+            args_template: "-xf \"{archive}\" -C \"{dest}\"".into(),
+            password_arg_template: None,
+            silent: true,
+            detected: true,
+            detected_path: win_tar.or_else(|| Some("PowerShell Expand-Archive".into())),
+            supported_extensions: vec![
+                "zip", "rar", "7z", "tar", "gz", "tgz", "xz", "bz2", "zst", "cab",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            enabled: true,
+        });
+    }
+
+    #[cfg(not(windows))]
+    {
+        let sevenzip_path = ["7zz", "7z", "7za"]
+            .iter()
+            .find_map(|b| find_in_path(b));
+        profiles.push(ExtractorProfile {
+            id: "7zip".into(),
+            name: "7-Zip (7z / 7zz)".into(),
+            kind: ExtractorKind::SevenZip,
+            executable: sevenzip_path.clone().unwrap_or_else(|| "7z".into()),
+            args_template: "x -y -o\"{dest}\" \"{archive}\"".into(),
+            password_arg_template: Some("-p{password}".into()),
+            silent: true,
+            detected: sevenzip_path.is_some(),
+            detected_path: sevenzip_path,
+            supported_extensions: all_archive_exts(),
+            enabled: true,
+        });
+
+        let unrar_path = find_in_path("unrar");
+        profiles.push(ExtractorProfile {
+            id: "winrar".into(),
+            name: "UnRAR".into(),
+            kind: ExtractorKind::WinRar,
+            executable: unrar_path.clone().unwrap_or_else(|| "unrar".into()),
+            args_template: "x -y -o+ \"{archive}\" \"{dest}/\"".into(),
+            password_arg_template: Some("-p{password}".into()),
+            silent: true,
+            detected: unrar_path.is_some(),
+            detected_path: unrar_path,
+            supported_extensions: vec!["rar".into()],
+            enabled: true,
+        });
+
+        let tar_path = find_in_path("tar");
+        let unzip_path = find_in_path("unzip");
+        profiles.push(ExtractorProfile {
+            id: "windows_native".into(),
+            name: "Sistema Nativo (tar / unzip)".into(),
+            kind: ExtractorKind::WindowsNative,
+            executable: tar_path.clone().unwrap_or_else(|| "tar".into()),
+            args_template: "-xf \"{archive}\" -C \"{dest}\"".into(),
+            password_arg_template: None,
+            silent: true,
+            detected: tar_path.is_some() || unzip_path.is_some(),
+            detected_path: tar_path.or(unzip_path),
+            supported_extensions: vec![
+                "zip", "tar", "gz", "tgz", "xz", "bz2", "zst",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            enabled: true,
+        });
+    }
 
     // Preserve any user-created custom plugins or custom overrides
     for old in existing {
@@ -414,21 +473,37 @@ async fn run_extractor_once(
             if status.success() {
                 return Ok(());
             }
-            // Fallback for .zip using PowerShell Expand-Archive
+            // Fallback for .zip using PowerShell Expand-Archive (Windows) or unzip (Linux/Unix)
             if archive_str.to_lowercase().ends_with(".zip") {
-                let ps_cmd = format!(
-                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                    archive_str.replace('\'', "''"),
-                    dest_str.replace('\'', "''")
-                );
-                let mut ps = Command::new("powershell");
-                ps.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd]);
-                let (ps_status, _ps_stdout, ps_stderr) =
-                    run_command_with_progress(ps, on_progress).await?;
-                if ps_status.success() {
-                    return Ok(());
+                #[cfg(windows)]
+                {
+                    let ps_cmd = format!(
+                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                        archive_str.replace('\'', "''"),
+                        dest_str.replace('\'', "''")
+                    );
+                    let mut ps = Command::new("powershell");
+                    ps.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd]);
+                    let (ps_status, _ps_stdout, ps_stderr) =
+                        run_command_with_progress(ps, on_progress).await?;
+                    if ps_status.success() {
+                        return Ok(());
+                    }
+                    return Err(anyhow!("Windows Nativo falhou: {}", ps_stderr.trim()));
                 }
-                return Err(anyhow!("Windows Nativo falhou: {}", ps_stderr.trim()));
+                #[cfg(not(windows))]
+                {
+                    if let Some(unzip_bin) = find_in_path("unzip") {
+                        let mut uz = Command::new(unzip_bin);
+                        uz.arg("-o").arg(&safe_archive_arg).arg("-d").arg(&dest_str);
+                        let (uz_status, _uz_out, uz_err) =
+                            run_command_with_progress(uz, on_progress).await?;
+                        if uz_status.success() {
+                            return Ok(());
+                        }
+                        return Err(anyhow!("unzip falhou: {}", uz_err.trim()));
+                    }
+                }
             }
             return Err(anyhow!("tar.exe falhou: {}", stderr.trim()));
         }

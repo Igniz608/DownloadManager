@@ -520,16 +520,27 @@ async fn download_bytes_with_retries(
 pub async fn install_yt_dlp(client: &Client) -> Result<PathBuf> {
     let dir = bin_dir();
     tokio::fs::create_dir_all(&dir).await?;
-    let dest = dir.join("yt-dlp.exe");
+    let (bin_name, dl_url) = if cfg!(windows) {
+        (
+            "yt-dlp.exe",
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+        )
+    } else {
+        (
+            "yt-dlp",
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
+        )
+    };
+    let dest = dir.join(bin_name);
     let dl_client = build_tool_download_client(client);
-    let bytes = download_bytes_with_retries(
-        &dl_client,
-        &["https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"],
-        512 * 1024,
-    )
-    .await?;
-    let tmp = dir.join("yt-dlp.exe.tmp");
+    let bytes = download_bytes_with_retries(&dl_client, &[dl_url], 512 * 1024).await?;
+    let tmp = dir.join(format!("{bin_name}.tmp"));
     tokio::fs::write(&tmp, &bytes).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).await;
+    }
     let _ = tokio::fs::remove_file(&dest).await;
     tokio::fs::rename(&tmp, &dest).await?;
     Ok(dest)
@@ -539,30 +550,51 @@ pub async fn install_ffmpeg_essentials(client: &Client) -> Result<PathBuf> {
     let dir = bin_dir();
     tokio::fs::create_dir_all(&dir).await?;
     let dl_client = build_tool_download_client(client);
-    let bytes = download_bytes_with_retries(
-        &dl_client,
-        &[
-            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-            "https://github.com/GyanD/codexffmpeg/releases/latest/download/ffmpeg-release-essentials.zip",
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-        ],
-        5 * 1024 * 1024,
-    )
-    .await?;
+    let (urls, archive_tmp_name, ffmpeg_name, ffprobe_name): (&[&str], &str, &str, &str) =
+        if cfg!(windows) {
+            (
+                &[
+                    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+                    "https://github.com/GyanD/codexffmpeg/releases/latest/download/ffmpeg-release-essentials.zip",
+                    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+                ],
+                "ffmpeg-essentials.zip.tmp",
+                "ffmpeg.exe",
+                "ffprobe.exe",
+            )
+        } else {
+            (
+                &[
+                    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+                ],
+                "ffmpeg-essentials.tar.xz.tmp",
+                "ffmpeg",
+                "ffprobe",
+            )
+        };
+    let bytes = download_bytes_with_retries(&dl_client, urls, 5 * 1024 * 1024).await?;
 
-    let zip_path = dir.join("ffmpeg-essentials.zip.tmp");
+    let zip_path = dir.join(archive_tmp_name);
     tokio::fs::write(&zip_path, &bytes).await?;
 
     let extract_dir = dir.join("ffmpeg_tmp");
     let _ = tokio::fs::remove_dir_all(&extract_dir).await;
     tokio::fs::create_dir_all(&extract_dir).await?;
 
-    let tar_bin = crate::extractor::find_windows_tar().unwrap_or_else(|| "tar.exe".to_string());
+    let tar_bin = if cfg!(windows) {
+        crate::extractor::find_windows_tar().unwrap_or_else(|| "tar.exe".to_string())
+    } else {
+        "tar".to_string()
+    };
     let mut tar_cmd = Command::new(tar_bin);
     crate::extractor::configure_silent_command(&mut tar_cmd);
+    if cfg!(windows) {
+        tar_cmd.arg("-xf");
+    } else {
+        tar_cmd.arg("-xJf");
+    }
     let out = tar_cmd
         .args([
-            "-xf",
             &zip_path.to_string_lossy(),
             "-C",
             &extract_dir.to_string_lossy(),
@@ -583,29 +615,39 @@ pub async fn install_ffmpeg_essentials(client: &Client) -> Result<PathBuf> {
     let mut found_ffprobe = None;
     for entry in walkdir_shallow(&extract_dir) {
         if let Some(name) = entry.file_name().and_then(|n| n.to_str()) {
-            if name.eq_ignore_ascii_case("ffmpeg.exe") {
+            if name.eq_ignore_ascii_case(ffmpeg_name) {
                 found_ffmpeg = Some(entry);
-            } else if name.eq_ignore_ascii_case("ffprobe.exe") {
+            } else if name.eq_ignore_ascii_case(ffprobe_name) {
                 found_ffprobe = Some(entry);
             }
         }
     }
 
-    let ffmpeg_dest = dir.join("ffmpeg.exe");
-    let ffmpeg_tmp = dir.join("ffmpeg.exe.tmp");
+    let ffmpeg_dest = dir.join(ffmpeg_name);
+    let ffmpeg_tmp = dir.join(format!("{ffmpeg_name}.tmp"));
     if let Some(src) = found_ffmpeg {
         tokio::fs::copy(&src, &ffmpeg_tmp).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&ffmpeg_tmp, std::fs::Permissions::from_mode(0o755)).await;
+        }
         let _ = tokio::fs::remove_file(&ffmpeg_dest).await;
         tokio::fs::rename(&ffmpeg_tmp, &ffmpeg_dest).await?;
     } else {
         let _ = tokio::fs::remove_file(&zip_path).await;
         let _ = tokio::fs::remove_dir_all(&extract_dir).await;
-        return Err(anyhow!("ffmpeg.exe não encontrado dentro do pacote baixado"));
+        return Err(anyhow!("{ffmpeg_name} não encontrado dentro do pacote baixado"));
     }
     if let Some(src) = found_ffprobe {
-        let ffprobe_dest = dir.join("ffprobe.exe");
-        let ffprobe_tmp = dir.join("ffprobe.exe.tmp");
+        let ffprobe_dest = dir.join(ffprobe_name);
+        let ffprobe_tmp = dir.join(format!("{ffprobe_name}.tmp"));
         if tokio::fs::copy(&src, &ffprobe_tmp).await.is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = tokio::fs::set_permissions(&ffprobe_tmp, std::fs::Permissions::from_mode(0o755)).await;
+            }
             let _ = tokio::fs::remove_file(&ffprobe_dest).await;
             let _ = tokio::fs::rename(&ffprobe_tmp, &ffprobe_dest).await;
         }

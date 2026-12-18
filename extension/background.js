@@ -1554,7 +1554,12 @@ async function checkExtensionUpdateFromPing(pingData) {
   const currentVer = manifest?.version || "0.0.0";
   if (compareSemver(targetVer, currentVer) <= 0) return;
 
-  if (manifest.update_url) {
+  const isManagedOrStore = Boolean(
+    manifest.update_url ||
+    manifest.browser_specific_settings?.gecko?.update_url ||
+    manifest.browser_specific_settings?.gecko?.id
+  );
+  if (isManagedOrStore) {
     if (chrome.runtime.requestUpdateCheck) {
       chrome.runtime.requestUpdateCheck(() => {
         void chrome.runtime.lastError;

@@ -1,0 +1,18 @@
+{
+    "addons":  {
+                   "vortexdl@igniz608.dev":  {
+                                                 "updates":  [
+                                                                 {
+                                                                     "version":  "1.0.1",
+                                                                     "update_link":  "https://raw.githubusercontent.com/Igniz608/DownloadManager/main/installer/vortexdl-firefox.xpi",
+                                                                     "update_hash":  "sha256:bb4c2c4e3b3b02f8cbe97fde5037b0a489f07e601dcf138896789cea3d863184",
+                                                                     "applications":  {
+                                                                                          "gecko":  {
+                                                                                                        "strict_min_version":  "140.0"
+                                                                                                    }
+                                                                                      }
+                                                                 }
+                                                             ]
+                                             }
+               }
+}

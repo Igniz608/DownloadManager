@@ -86,6 +86,7 @@ $GeckoSettings = [ordered]@{
     gecko = [ordered]@{
         id = "vortexdl@igniz608.dev"
         strict_min_version = "140.0"
+        update_url = "https://raw.githubusercontent.com/Igniz608/DownloadManager/main/installer/firefox-updates.json"
         data_collection_permissions = [ordered]@{
             required = @("none")
         }
@@ -101,6 +102,50 @@ $FirefoxJson = Format-CleanJson $FirefoxManifest
 
 $FirefoxZip = Join-Path $OutputDir "VortexDL-Extension-Firefox-v$ExtVersion.zip"
 Write-ZipFromStaging $FirefoxStaging $FirefoxZip
+
+# 3) Update installer/firefox-updates.json from signed installer/vortexdl-firefox.xpi
+$SignedXpiPath = Join-Path $RepoRoot "installer\vortexdl-firefox.xpi"
+if (Test-Path $SignedXpiPath) {
+    $xpiArchive = [System.IO.Compression.ZipFile]::OpenRead($SignedXpiPath)
+    try {
+        $xpiManifestEntry = $xpiArchive.GetEntry("manifest.json")
+        if ($xpiManifestEntry) {
+            $sr = New-Object System.IO.StreamReader($xpiManifestEntry.Open(), $Utf8NoBom)
+            try {
+                $xpiManifest = $sr.ReadToEnd() | ConvertFrom-Json
+            } finally {
+                $sr.Close()
+            }
+            $xpiVersion = if ($xpiManifest.version) { [string]$xpiManifest.version } else { $ExtVersion }
+            $xpiId = if ($xpiManifest.browser_specific_settings.gecko.id) { [string]$xpiManifest.browser_specific_settings.gecko.id } else { "vortexdl@igniz608.dev" }
+            $xpiMinVer = if ($xpiManifest.browser_specific_settings.gecko.strict_min_version) { [string]$xpiManifest.browser_specific_settings.gecko.strict_min_version } else { "140.0" }
+            $xpiHash = (Get-FileHash -Path $SignedXpiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+            $updatesManifest = [ordered]@{
+                addons = [ordered]@{
+                    $xpiId = [ordered]@{
+                        updates = @(
+                            [ordered]@{
+                                version = $xpiVersion
+                                update_link = "https://raw.githubusercontent.com/Igniz608/DownloadManager/main/installer/vortexdl-firefox.xpi"
+                                update_hash = "sha256:$xpiHash"
+                                applications = [ordered]@{
+                                    gecko = [ordered]@{
+                                        strict_min_version = $xpiMinVer
+                                    }
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            $UpdatesJsonPath = Join-Path $RepoRoot "installer\firefox-updates.json"
+            [System.IO.File]::WriteAllText($UpdatesJsonPath, (Format-CleanJson $updatesManifest), $Utf8NoBom)
+        }
+    } finally {
+        $xpiArchive.Dispose()
+    }
+}
 
 Write-Host "Store extension packages ready:" -ForegroundColor Green
 Get-Item $ChromiumZip, $FirefoxZip | ForEach-Object {

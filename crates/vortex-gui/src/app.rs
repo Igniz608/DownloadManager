@@ -5784,7 +5784,14 @@ impl VortexApp {
                         let names: Vec<(String, String)> = settings
                             .extractors
                             .iter()
-                            .map(|e| (e.id.clone(), e.name.clone()))
+                            .map(|e| {
+                                let label = if e.detected {
+                                    e.name.clone()
+                                } else {
+                                    format!("{} (não detectado)", e.name)
+                                };
+                                (e.id.clone(), label)
+                            })
                             .collect();
                         let cur_label = extractor_display_name(&settings.default_extractor_id, &settings.extractors);
                         if ui_style.is_silicone() {

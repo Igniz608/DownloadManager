@@ -38,15 +38,8 @@ import androidx.core.content.FileProvider
 import com.igniz608.vortexdl.core.*
 import com.igniz608.vortexdl.service.DownloadForegroundService
 import com.igniz608.vortexdl.ui.theme.VortexTheme
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 
 private data class PendingDownloadStart(
     val url: String,
@@ -138,7 +131,6 @@ fun VortexAndroidApp(
     onConsumeSharedUrl: () -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     var appLang by remember { mutableStateOf(AppPrefs.getLang(context)) }
     val strings = remember(appLang) { AppStrings(appLang.resolve()) }
@@ -146,10 +138,11 @@ fun VortexAndroidApp(
     var selectedTab by remember { mutableIntStateOf(0) }
     var snapshot by remember { mutableStateOf(VortexBridge.fetchSnapshot()) }
     val mediaItems by AndroidMediaEngine.items.collectAsState()
-    val combinedDownloads = remember(snapshot.downloads, mediaItems) {
-        mediaItems.map { it.toDownloadDto() } + snapshot.downloads
+    val compressJobs by VideoCompressor.jobs.collectAsState()
+    val combinedDownloads = remember(snapshot.downloads, mediaItems, compressJobs) {
+        compressJobs.map { it.toDownloadDto() } + mediaItems.map { it.toDownloadDto() } + snapshot.downloads
     }
-    val combinedActiveCount = snapshot.activeCount + mediaItems.count { it.isActive }
+    val combinedActiveCount = snapshot.activeCount + mediaItems.count { it.isActive } + compressJobs.count { it.isActive }
     val combinedSpeedBps = snapshot.totalDownloadBps + mediaItems.filter { it.isActive }.sumOf { it.speedBps }
 
     var showAddDialog by remember { mutableStateOf(false) }
@@ -162,6 +155,7 @@ fun VortexAndroidApp(
     var duplicatePrompt by remember { mutableStateOf<PendingDownloadStart?>(null) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var deleteTargets by remember { mutableStateOf<List<DownloadDto>>(emptyList()) }
+    var compressTargets by remember { mutableStateOf<List<File>>(emptyList()) }
 
     fun resolveDefaultDownloadDir(): String {
         return VortexBridge.fetchSettings().defaultDownloadDir.ifBlank {
@@ -323,22 +317,20 @@ fun VortexAndroidApp(
                             Icon(Icons.Default.Share, contentDescription = strings.share)
                         }
                         IconButton(onClick = {
-                            val files = selectedItems.mapNotNull { File(it.filePath).takeIf(File::exists) }
-                            if (files.isEmpty()) {
-                                Toast.makeText(context, "Nenhum arquivo concluído selecionado.", Toast.LENGTH_SHORT).show()
+                            val videos = selectedItems
+                                .map { File(it.filePath) }
+                                .filter { VideoCompressor.isVideoFile(it) }
+                            if (videos.isEmpty()) {
+                                Toast.makeText(
+                                    context,
+                                    "Selecione um vídeo concluído (.mp4, .mkv, .mov, .webm...).",
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             } else {
-                                scope.launch {
-                                    val zipFile = compressFilesToZip(files, resolveDefaultDownloadDir())
-                                    if (zipFile != null) {
-                                        Toast.makeText(context, "Compactado: ${zipFile.name}", Toast.LENGTH_LONG).show()
-                                        selectedIds = emptySet()
-                                    } else {
-                                        Toast.makeText(context, "Erro ao comprimir arquivos.", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
+                                compressTargets = videos
                             }
                         }) {
-                            Icon(Icons.Default.FolderZip, contentDescription = strings.compress)
+                            Icon(Icons.Default.Compress, contentDescription = strings.compress)
                         }
                         IconButton(onClick = { deleteTargets = selectedItems }) {
                             Icon(Icons.Default.DeleteOutline, contentDescription = strings.delete)
@@ -457,10 +449,10 @@ fun VortexAndroidApp(
                         selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
                     },
                     onPause = { id ->
-                        if (AndroidMediaEngine.isMediaId(id)) {
-                            AndroidMediaEngine.cancelOrRemove(id, false)
-                        } else {
-                            VortexBridge.pauseDownload(id)
+                        when {
+                            VideoCompressor.isCompressId(id) -> VideoCompressor.cancelOrRemove(id, false)
+                            AndroidMediaEngine.isMediaId(id) -> AndroidMediaEngine.cancelOrRemove(id, false)
+                            else -> VortexBridge.pauseDownload(id)
                         }
                     },
                     onResume = { id ->
@@ -476,12 +468,12 @@ fun VortexAndroidApp(
                                     quality = AppPrefs.getDefaultQuality(context)
                                 )
                             }
-                        } else {
+                        } else if (!VideoCompressor.isCompressId(id)) {
                             VortexBridge.resumeDownload(id)
                         }
                     },
                     onPriority = { id, delta ->
-                        if (!AndroidMediaEngine.isMediaId(id)) {
+                        if (!AndroidMediaEngine.isMediaId(id) && !VideoCompressor.isCompressId(id)) {
                             VortexBridge.adjustPriority(id, delta)
                         }
                     },
@@ -669,6 +661,74 @@ fun VortexAndroidApp(
         )
     }
 
+    if (compressTargets.isNotEmpty()) {
+        var chosenLevel by remember { mutableStateOf(AndroidCompressionLevel.LEVEL_2_BALANCED) }
+        var chosenCodec by remember { mutableStateOf(AndroidCompressionCodec.H264) }
+        AlertDialog(
+            onDismissRequest = { compressTargets = emptyList() },
+            title = { Text(strings.compress) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (compressTargets.size == 1) compressTargets.first().name
+                        else "${compressTargets.size} vídeo(s)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text("Nível de compressão", style = MaterialTheme.typography.labelLarge)
+                    AndroidCompressionLevel.entries.forEach { lvl ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(onClick = { chosenLevel = lvl }),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = chosenLevel == lvl, onClick = { chosenLevel = lvl })
+                            Column {
+                                Text(lvl.labelPt, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(lvl.descPt, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    Text("Codec", style = MaterialTheme.typography.labelLarge)
+                    AndroidCompressionCodec.entries.forEach { cdc ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(onClick = { chosenCodec = cdc }),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = chosenCodec == cdc, onClick = { chosenCodec = cdc })
+                            Text(cdc.label, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        DownloadForegroundService.ensureStarted(context)
+                        VideoCompressor.compressVideos(context, compressTargets, chosenLevel, chosenCodec)
+                        selectedIds = emptySet()
+                        compressTargets = emptyList()
+                    }
+                ) {
+                    Text("Comprimir")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { compressTargets = emptyList() }) {
+                    Text(strings.cancel)
+                }
+            }
+        )
+    }
+
     if (deleteTargets.isNotEmpty()) {
         var deleteFromDisk by remember { mutableStateOf(false) }
         AlertDialog(
@@ -691,10 +751,10 @@ fun VortexAndroidApp(
                 Button(
                     onClick = {
                         deleteTargets.forEach { target ->
-                            if (AndroidMediaEngine.isMediaId(target.id)) {
-                                AndroidMediaEngine.cancelOrRemove(target.id, deleteFromDisk)
-                            } else {
-                                VortexBridge.removeDownload(target.id, deleteFromDisk)
+                            when {
+                                VideoCompressor.isCompressId(target.id) -> VideoCompressor.cancelOrRemove(target.id, deleteFromDisk)
+                                AndroidMediaEngine.isMediaId(target.id) -> AndroidMediaEngine.cancelOrRemove(target.id, deleteFromDisk)
+                                else -> VortexBridge.removeDownload(target.id, deleteFromDisk)
                             }
                         }
                         selectedIds = selectedIds - deleteTargets.map { it.id }.toSet()
@@ -829,17 +889,17 @@ private fun DownloadsTab(
                             } else if (item.isActive) {
                                 IconButton(onClick = { onPause(item.id) }) {
                                     Icon(
-                                        if (AndroidMediaEngine.isMediaId(item.id)) Icons.Default.Stop else Icons.Default.Pause,
+                                        if (AndroidMediaEngine.isMediaId(item.id) || VideoCompressor.isCompressId(item.id)) Icons.Default.Stop else Icons.Default.Pause,
                                         contentDescription = "Pausar"
                                     )
                                 }
-                            } else {
+                            } else if (!VideoCompressor.isCompressId(item.id)) {
                                 IconButton(onClick = { onResume(item.id) }) {
                                     Icon(Icons.Default.PlayArrow, contentDescription = "Retomar")
                                 }
                             }
 
-                            if (!AndroidMediaEngine.isMediaId(item.id)) {
+                            if (!AndroidMediaEngine.isMediaId(item.id) && !VideoCompressor.isCompressId(item.id)) {
                                 IconButton(onClick = { onPriority(item.id, 1) }) {
                                     Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Aumentar prioridade")
                                 }
@@ -1270,32 +1330,4 @@ private fun shareFiles(context: android.content.Context, files: List<File>) {
         }
         context.startActivity(Intent.createChooser(intent, "Compartilhar"))
     }
-}
-
-private suspend fun compressFilesToZip(files: List<File>, outputDir: String): File? = withContext(Dispatchers.IO) {
-    runCatching {
-        val dir = File(outputDir).apply { mkdirs() }
-        val zipName = if (files.size == 1) {
-            "${files.first().nameWithoutExtension}.zip"
-        } else {
-            "VortexDL_${System.currentTimeMillis()}.zip"
-        }
-        val outFile = File(dir, suggestUniqueName(dir.absolutePath, zipName))
-        ZipOutputStream(FileOutputStream(outFile)).use { zos ->
-            val buf = ByteArray(16 * 1024)
-            files.forEach { file ->
-                if (!file.exists()) return@forEach
-                zos.putNextEntry(ZipEntry(file.name))
-                FileInputStream(file).use { fis ->
-                    while (true) {
-                        val read = fis.read(buf)
-                        if (read <= 0) break
-                        zos.write(buf, 0, read)
-                    }
-                }
-                zos.closeEntry()
-            }
-        }
-        outFile
-    }.getOrNull()
 }

@@ -12,6 +12,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.igniz608.vortexdl.MainActivity
 import com.igniz608.vortexdl.core.AndroidMediaEngine
+import com.igniz608.vortexdl.core.VideoCompressor
 import com.igniz608.vortexdl.core.VortexBridge
 import com.igniz608.vortexdl.core.formatSpeed
 import kotlinx.coroutines.CoroutineScope
@@ -39,7 +40,7 @@ class DownloadForegroundService : Service() {
                 var idleTicks = 0
                 while (isActive) {
                     val snap = VortexBridge.fetchSnapshot()
-                    val totalActive = snap.activeCount + AndroidMediaEngine.activeCount()
+                    val totalActive = snap.activeCount + AndroidMediaEngine.activeCount() + VideoCompressor.activeCount()
                     val totalSpeed = snap.totalDownloadBps + AndroidMediaEngine.totalSpeedBps()
                     if (totalActive > 0) {
                         idleTicks = 0

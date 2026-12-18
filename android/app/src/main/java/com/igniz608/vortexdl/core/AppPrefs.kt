@@ -92,7 +92,7 @@ class AppStrings(val lang: String) {
     val rename get() = t("Renomear", "Rename", "Renombrar")
     val replace get() = t("Substituir", "Replace", "Reemplazar")
     val share get() = t("Compartilhar", "Share", "Compartir")
-    val compress get() = t("Comprimir (ZIP)", "Compress (ZIP)", "Comprimir (ZIP)")
+    val compress get() = t("Comprimir vídeo", "Compress video", "Comprimir video")
     val selectAll get() = t("Todos", "All", "Todos")
     val selected get() = t("selecionado(s)", "selected", "seleccionado(s)")
     val askQualityEveryTime get() = t("Perguntar qualidade ao compartilhar", "Ask quality when sharing", "Preguntar calidad al compartir")

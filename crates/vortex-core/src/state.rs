@@ -175,6 +175,11 @@ fn write_file_atomic_with_retry(path: &Path, contents: &str) -> Result<()> {
         .unwrap_or("data");
     let tmp = path.with_file_name(format!("{stem}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
 
     for attempt in 0..8 {
         match std::fs::rename(&tmp, path) {
@@ -283,20 +288,50 @@ pub fn recover_interrupted_downloads(parsed: &mut PersistedState) {
     }
 }
 
-pub fn load_state() -> PersistedState {
-    let path = state_path();
-    if let Some(mut parsed) = load_json_with_retry::<PersistedState>(&path) {
+pub fn redact_completed_secrets(state: &mut PersistedState) {
+    for item in &mut state.downloads {
+        if item.status == DownloadStatus::Completed {
+            item.headers.retain(|k, _| {
+                !matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "cookie" | "authorization" | "proxy-authorization"
+                )
+            });
+            let needs_password = item
+                .extraction_status
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("senha"));
+            if !needs_password {
+                item.extract_password = None;
+            }
+        }
+    }
+}
+
+pub fn load_state_from_path(path: &Path) -> PersistedState {
+    if let Some(mut parsed) = load_json_with_retry::<PersistedState>(path) {
         recover_interrupted_downloads(&mut parsed);
         return parsed;
     }
     PersistedState::default()
 }
 
-pub fn save_state(state: &PersistedState) -> Result<()> {
+pub fn save_state_to_path(path: &Path, state: &PersistedState) -> Result<()> {
     let _guard = STATE_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut clean = state.clone();
+    redact_completed_secrets(&mut clean);
+    let json = serde_json::to_string_pretty(&clean)?;
+    write_file_atomic_with_retry(path, &json)
+}
+
+pub fn load_state() -> PersistedState {
     let path = state_path();
-    let json = serde_json::to_string_pretty(state)?;
-    write_file_atomic_with_retry(&path, &json)
+    load_state_from_path(&path)
+}
+
+pub fn save_state(state: &PersistedState) -> Result<()> {
+    let path = state_path();
+    save_state_to_path(&path, state)
 }
 
 #[cfg(test)]

@@ -872,7 +872,7 @@ async fn run_yt_dlp_probe(
         cmd.args(["--js-runtimes", rt]);
     }
     append_yt_dlp_headers(&mut cmd, headers, include_cookies);
-    cmd.arg(url);
+    cmd.arg("--").arg(url);
     run_cancellable_output(cmd, cancel)
         .await
         .context("Falha ao executar yt-dlp")
@@ -910,6 +910,8 @@ async fn probe_media_url_impl(
     single_video: bool,
     cancel: Option<&Arc<DownloadCancelHandle>>,
 ) -> Result<MediaProbeResult> {
+    let url_clean = crate::package_grabber::validate_http_url(url)?;
+    let url = url_clean.as_str();
     let include_cookies = !is_youtube_url(url);
     let mut output = match run_yt_dlp_probe(
         yt_dlp_path,
@@ -1476,6 +1478,7 @@ async fn resolve_ytdlp_direct_plan(
     item: &DownloadItem,
     cancel: &Arc<DownloadCancelHandle>,
 ) -> Result<Option<DirectMediaPlan>> {
+    let clean_url = crate::package_grabber::validate_http_url(&item.url)?;
     let fmt_spec = item
         .media_info
         .as_ref()
@@ -1505,7 +1508,7 @@ async fn resolve_ytdlp_direct_plan(
         }
         cmd.args(["--add-header", &format!("{k}: {v}")]);
     }
-    cmd.arg(&item.url);
+    cmd.arg("--").arg(&clean_url);
 
     let Some(output) = run_cancellable_output(cmd, Some(cancel))
         .await
@@ -2110,6 +2113,7 @@ where
         + Send
         + Sync,
 {
+    crate::package_grabber::validate_http_url(&item.url)?;
     let include_cookies = !is_youtube_url(&item.url);
     let res = run_yt_dlp_download_attempt(
         yt_dlp_path,
@@ -2217,7 +2221,7 @@ where
 
     append_yt_dlp_headers(&mut cmd, &item.headers, include_cookies);
 
-    cmd.arg(&item.url)
+    cmd.arg("--").arg(&item.url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 

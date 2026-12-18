@@ -167,6 +167,24 @@ pub fn url_decode_lossy(input: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+pub fn validate_http_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow::anyhow!("URL vazia."));
+    }
+    if trimmed.starts_with('-') {
+        return Err(anyhow::anyhow!("URL inválida."));
+    }
+    if trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err(anyhow::anyhow!("URL contém caracteres de controle inválidos."));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| anyhow::anyhow!("URL inválida."))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(trimmed.to_string()),
+        other => Err(anyhow::anyhow!("Esquema de URL não suportado: {other}")),
+    }
+}
+
 pub fn sanitize_filename(name: &str) -> String {
     let trimmed = name.trim().trim_matches('"');
     let replaced: String = trimmed
@@ -176,12 +194,72 @@ pub fn sanitize_filename(name: &str) -> String {
             _ => c,
         })
         .collect();
-    let trimmed_dots = replaced.trim_matches(|c| c == '.' || c == ' ');
-    if trimmed_dots.is_empty() {
+    let mut no_parent_ref = replaced;
+    while no_parent_ref.contains("..") {
+        no_parent_ref = no_parent_ref.replace("..", "_");
+    }
+    let trimmed_dots = no_parent_ref.trim_matches(|c| c == '.' || c == ' ');
+    let mut clean = if trimmed_dots.is_empty() {
         "download.bin".to_string()
     } else {
         trimmed_dots.to_string()
+    };
+
+    let stem = clean.split('.').next().unwrap_or("");
+    let is_win_reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_win_reserved {
+        clean = format!("_{clean}");
     }
+
+    const MAX_NAME_BYTES: usize = 180;
+    if clean.len() > MAX_NAME_BYTES {
+        let ext_part = clean
+            .rfind('.')
+            .and_then(|idx| {
+                let ext = &clean[idx..];
+                if idx > 0 && ext.len() >= 2 && ext.len() <= 17 {
+                    Some(ext.to_string())
+                } else {
+                    None
+                }
+            });
+        let suffix = ext_part.as_deref().unwrap_or("");
+        let max_prefix = MAX_NAME_BYTES.saturating_sub(suffix.len());
+        let mut end = max_prefix.min(clean.len());
+        while end > 0 && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        clean = format!("{}{}", clean[..end].trim_end_matches('.'), suffix);
+        if clean.is_empty() {
+            clean = "download.bin".to_string();
+        }
+    }
+
+    clean
 }
 
 pub fn is_html_probe(info: &ProbeResult) -> bool {

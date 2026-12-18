@@ -319,6 +319,7 @@ pub async fn extract_archive_with_progress(
             archive_path.display()
         ));
     }
+    validate_zip_entries_safe(archive_path)?;
 
     let final_dest = if into_subfolder {
         let folder_name = archive_stem_clean(archive_path);
@@ -401,8 +402,13 @@ async fn run_extractor_once(
         } else {
             find_windows_tar().unwrap_or_else(|| profile.executable.clone())
         };
+        let safe_archive_arg = if archive_str.starts_with('-') {
+            format!("./{archive_str}")
+        } else {
+            archive_str.clone()
+        };
         let mut cmd = Command::new(&tar_bin);
-        cmd.arg("-xf").arg(&archive_str).arg("-C").arg(&dest_str);
+        cmd.arg("-xf").arg(&safe_archive_arg).arg("-C").arg(&dest_str);
 
         if let Ok((status, _stdout, stderr)) = run_command_with_progress(cmd, on_progress).await {
             if status.success() {
@@ -442,7 +448,7 @@ async fn run_extractor_once(
                 } else {
                     cmd.arg("-p");
                 }
-                cmd.arg(format!("-o{dest_str}")).arg(&archive_str);
+                cmd.arg(format!("-o{dest_str}")).arg("--").arg(&archive_str);
                 let (status, stdout, stderr) =
                     run_command_with_progress(cmd, on_progress).await?;
                 if status.success() {
@@ -463,34 +469,7 @@ async fn run_extractor_once(
         }
     }
 
-    let mut rendered = profile
-        .args_template
-        .replace("{archive}", &archive_str)
-        .replace("{dest}", &dest_str);
-
-    if let Some(pw) = password {
-        if let Some(ref pw_tpl) = profile.password_arg_template {
-            let pw_arg = pw_tpl.replace("{password}", pw);
-            rendered = format!("{pw_arg} {rendered}");
-        }
-    } else if matches!(
-        profile.kind,
-        ExtractorKind::NanaZip | ExtractorKind::SevenZip
-    ) {
-        // Passing `-p` disables interactive stdin password prompts so encrypted archives fail fast.
-        rendered = format!("-p {rendered}");
-    } else if profile.kind == ExtractorKind::WinRar {
-        rendered = format!("-p- {rendered}");
-    }
-
-    let mut args = split_command_args(&rendered);
-    if matches!(
-        profile.kind,
-        ExtractorKind::NanaZip | ExtractorKind::SevenZip
-    ) && !args.iter().any(|a| a.starts_with("-bsp"))
-    {
-        args.push("-bsp1".to_string());
-    }
+    let args = build_extractor_args(profile, &archive_str, &dest_str, password);
 
     let mut cmd = Command::new(&profile.executable);
     cmd.args(&args);
@@ -615,6 +594,133 @@ fn parse_progress_percent(segment: &str) -> Option<u8> {
         }
     }
     None
+}
+
+fn is_unsafe_archive_entry_name(name: &str) -> bool {
+    if name.contains('\0') {
+        return true;
+    }
+    if name.starts_with('/') || name.starts_with('\\') {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    name.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+pub fn validate_zip_entries_safe(archive_path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let is_zip = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip {
+        return Ok(());
+    }
+
+    let mut file = std::fs::File::open(archive_path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 22 {
+        return Ok(());
+    }
+
+    let tail_len = file_len.min(65557) as usize;
+    file.seek(SeekFrom::End(-(tail_len as i64)))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)?;
+
+    let eocd_pos = (0..=tail.len().saturating_sub(22))
+        .rev()
+        .find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]);
+    let Some(pos) = eocd_pos else {
+        return Ok(());
+    };
+
+    let cd_size = u32::from_le_bytes(tail[pos + 12..pos + 16].try_into().unwrap());
+    let cd_offset = u32::from_le_bytes(tail[pos + 16..pos + 20].try_into().unwrap());
+    if cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
+        return Ok(());
+    }
+    if (cd_offset as u64).saturating_add(cd_size as u64) > file_len {
+        return Err(anyhow!("Cabeçalho ZIP inválido (Central Directory fora dos limites)"));
+    }
+
+    file.seek(SeekFrom::Start(cd_offset as u64))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd)?;
+
+    let mut off = 0usize;
+    while off + 46 <= cd.len() {
+        if cd[off..off + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            break;
+        }
+        let name_len = u16::from_le_bytes([cd[off + 28], cd[off + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[off + 30], cd[off + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[off + 32], cd[off + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes(cd[off + 38..off + 42].try_into().unwrap());
+        let next = off + 46 + name_len + extra_len + comment_len;
+        if next > cd.len() {
+            return Err(anyhow!("Entrada ZIP corrompida no Central Directory"));
+        }
+        let name = String::from_utf8_lossy(&cd[off + 46..off + 46 + name_len]);
+        if is_unsafe_archive_entry_name(&name) {
+            return Err(anyhow!(
+                "Arquivo ZIP bloqueado por conter caminho inseguro (Zip Slip): {name}"
+            ));
+        }
+        if ((ext_attr >> 16) & 0o170000) == 0o120000 {
+            return Err(anyhow!(
+                "Arquivo ZIP bloqueado por conter link simbólico inseguro: {name}"
+            ));
+        }
+        off = next;
+    }
+
+    Ok(())
+}
+
+pub fn build_extractor_args(
+    profile: &ExtractorProfile,
+    archive_str: &str,
+    dest_str: &str,
+    password: Option<&str>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let is_seven_zip_like = matches!(
+        profile.kind,
+        ExtractorKind::NanaZip | ExtractorKind::SevenZip
+    );
+
+    if let Some(pw) = password {
+        if let Some(ref pw_tpl) = profile.password_arg_template {
+            args.push(pw_tpl.replace("{password}", pw));
+        }
+    } else if is_seven_zip_like {
+        args.push("-p".to_string());
+    } else if profile.kind == ExtractorKind::WinRar {
+        args.push("-p-".to_string());
+    }
+
+    let mut replaced_archive = false;
+    for raw_tok in split_command_args(&profile.args_template) {
+        if is_seven_zip_like && raw_tok == "{archive}" && !replaced_archive {
+            args.push("--".to_string());
+            replaced_archive = true;
+        }
+        let tok = raw_tok
+            .replace("{archive}", archive_str)
+            .replace("{dest}", dest_str);
+        args.push(tok);
+    }
+
+    if is_seven_zip_like && !args.iter().any(|a| a.starts_with("-bsp")) {
+        args.push("-bsp1".to_string());
+    }
+
+    args
 }
 
 fn split_command_args(input: &str) -> Vec<String> {

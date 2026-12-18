@@ -3,8 +3,10 @@ use crate::media_engine::{detect_media_tools, probe_media_url, probe_single_medi
 use crate::model::{MediaProbeResult, NewDownloadRequest, NewMediaRequest};
 use crate::state::app_data_dir;
 use anyhow::Result;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,6 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
 
 #[cfg(windows)]
 use winreg::{RegKey, enums::*};
@@ -107,24 +108,104 @@ pub struct BrowserResolvedResponse {
     pub message: String,
 }
 
+fn is_allowed_localhost_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        return rest == "::1]" || rest.starts_with("::1]:");
+    }
+    let name = h.split(':').next().unwrap_or("");
+    matches!(name, "127.0.0.1" | "localhost")
+}
+
+fn is_allowed_extension_origin(origin: &str) -> bool {
+    let low = origin.trim().to_ascii_lowercase();
+    low.starts_with("chrome-extension://")
+        || low.starts_with("moz-extension://")
+        || low.starts_with("safari-web-extension://")
+}
+
+fn apply_extension_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type"),
+    );
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+}
+
+async fn ipc_security_guard(req: Request, next: Next) -> Response {
+    if let Some(host_val) = req.headers().get(header::HOST) {
+        let Ok(host_str) = host_val.to_str() else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if !is_allowed_localhost_host(host_str) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+
+    let origin_header = req.headers().get(header::ORIGIN).cloned();
+    if let Some(ref origin_val) = origin_header {
+        let Ok(origin_str) = origin_val.to_str() else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if !is_allowed_extension_origin(origin_str) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    } else if let Some(fetch_site) = req.headers().get("sec-fetch-site") {
+        if let Ok(site_str) = fetch_site.to_str() {
+            let low = site_str.trim().to_ascii_lowercase();
+            if low == "cross-site" || low == "same-site" {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
+    }
+
+    if req.method() == Method::OPTIONS {
+        if let Some(ref origin_val) = origin_header {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            apply_extension_cors_headers(resp.headers_mut(), origin_val);
+            return resp;
+        }
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let mut resp = next.run(req).await;
+    if let Some(ref origin_val) = origin_header {
+        apply_extension_cors_headers(resp.headers_mut(), origin_val);
+    }
+    resp
+}
+
+pub fn build_ipc_router(manager: Arc<DownloadManager>, _port: u16) -> Router {
+    Router::new()
+        .route("/api/ping", get(handle_ping))
+        .route("/api/status", get(handle_status))
+        .route("/api/downloads", post(handle_add_download))
+        .route("/api/grab", post(handle_grab))
+        .route("/api/browser-pending", get(handle_browser_pending))
+        .route("/api/browser-resolved", post(handle_browser_resolved))
+        .route("/api/media", post(handle_add_media))
+        .route("/api/media/probe", post(handle_probe_media))
+        .route("/api/torrent", post(handle_add_torrent))
+        .route("/api/pause-all", post(handle_pause_all))
+        .route("/api/resume-all", post(handle_resume_all))
+        .route("/api/ext-log", post(handle_ext_log))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn(ipc_security_guard))
+        .with_state(manager)
+}
+
 pub fn spawn_ipc_server(manager: Arc<DownloadManager>, port: u16) {
     let runtime = tokio::runtime::Handle::current();
     runtime.spawn(async move {
-        let app = Router::new()
-            .route("/api/ping", get(handle_ping))
-            .route("/api/status", get(handle_status))
-            .route("/api/downloads", post(handle_add_download))
-            .route("/api/grab", post(handle_grab))
-            .route("/api/browser-pending", get(handle_browser_pending))
-            .route("/api/browser-resolved", post(handle_browser_resolved))
-            .route("/api/media", post(handle_add_media))
-            .route("/api/media/probe", post(handle_probe_media))
-            .route("/api/torrent", post(handle_add_torrent))
-            .route("/api/pause-all", post(handle_pause_all))
-            .route("/api/resume-all", post(handle_resume_all))
-            .route("/api/ext-log", post(handle_ext_log))
-            .layer(CorsLayer::permissive())
-            .with_state(manager);
+        let app = build_ipc_router(manager, port);
 
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
@@ -173,8 +254,10 @@ async fn handle_status(State(mgr): State<Arc<DownloadManager>>) -> Json<StatusRe
 
 async fn handle_add_download(
     State(mgr): State<Arc<DownloadManager>>,
-    Json(req): Json<NewDownloadRequest>,
+    Json(mut req): Json<NewDownloadRequest>,
 ) -> (StatusCode, Json<ApiActionResponse>) {
+    req.save_dir = None;
+    req.extractor_override = None;
     match mgr.add_http_download(req) {
         Ok(id) => (
             StatusCode::OK,
@@ -197,8 +280,13 @@ async fn handle_add_download(
 
 async fn handle_grab(
     State(mgr): State<Arc<DownloadManager>>,
-    Json(payload): Json<GrabPayload>,
+    Json(mut payload): Json<GrabPayload>,
 ) -> Json<ApiActionResponse> {
+    payload.urls.retain(|u| {
+        let low = u.trim().to_ascii_lowercase();
+        low.starts_with("http://") || low.starts_with("https://") || low.starts_with("magnet:")
+    });
+    payload.urls.truncate(2000);
     let count = payload.urls.len();
     mgr.request_focus_grabber();
     mgr.probe_urls_into_grabber(payload.urls, payload.headers);
@@ -241,8 +329,9 @@ async fn handle_browser_resolved(
 
 async fn handle_add_media(
     State(mgr): State<Arc<DownloadManager>>,
-    Json(req): Json<NewMediaRequest>,
+    Json(mut req): Json<NewMediaRequest>,
 ) -> (StatusCode, Json<ApiActionResponse>) {
+    req.save_dir = None;
     match mgr.add_media_download(req) {
         Ok(id) => (
             StatusCode::OK,
@@ -309,6 +398,17 @@ async fn handle_add_torrent(
     State(mgr): State<Arc<DownloadManager>>,
     Json(payload): Json<TorrentPayload>,
 ) -> (StatusCode, Json<ApiActionResponse>) {
+    let low = payload.source.trim().to_ascii_lowercase();
+    if !(low.starts_with("magnet:") || low.starts_with("http://") || low.starts_with("https://")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiActionResponse {
+                ok: false,
+                message: "Fonte de torrent deve ser magnet:, http:// ou https://".into(),
+                id: None,
+            }),
+        );
+    }
     let dir = mgr.default_torrent_dir();
     match mgr.add_torrent_async(&payload.source, dir) {
         Ok(id) => (
@@ -350,13 +450,27 @@ async fn handle_resume_all(State(mgr): State<Arc<DownloadManager>>) -> Json<ApiA
 
 async fn handle_ext_log(Json(payload): Json<serde_json::Value>) -> StatusCode {
     use std::io::Write;
+    const MAX_LOG_ENTRY_BYTES: usize = 32 * 1024;
+    const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    let Ok(serialized) = serde_json::to_string(&payload) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if serialized.len() > MAX_LOG_ENTRY_BYTES {
+        return StatusCode::PAYLOAD_TOO_LARGE;
+    }
     let log_path = app_data_dir().join("extension-debug.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
-        let _ = writeln!(file, "{payload}");
+    let truncate_existing = std::fs::metadata(&log_path)
+        .map(|m| m.len() > MAX_LOG_FILE_BYTES)
+        .unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate_existing {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut file) = opts.open(&log_path) {
+        let _ = writeln!(file, "{serialized}");
     }
     StatusCode::OK
 }
@@ -933,6 +1047,22 @@ pub fn bundled_extension_version(exe_hint: Option<&Path>) -> Option<String> {
     parse_extension_manifest_version(&raw)
 }
 
+pub fn should_trigger_firefox_xpi_migration(
+    prev_synced_ver: Option<&str>,
+    bundled_ver: &str,
+) -> bool {
+    let Some(bundled) = crate::updater::parse_semver(bundled_ver) else {
+        return false;
+    };
+    if bundled < (1, 0, 2) {
+        return false;
+    }
+    match prev_synced_ver.and_then(crate::updater::parse_semver) {
+        Some(prev) => prev < (1, 0, 2),
+        None => true,
+    }
+}
+
 pub fn sync_registered_browser_extensions(gui_exe: &Path) -> Result<Vec<String>> {
     #[cfg(windows)]
     {
@@ -1123,5 +1253,15 @@ mod tests {
         );
         assert_eq!(parse_extension_manifest_version(r#"{"version":""}"#), None);
         assert_eq!(parse_extension_manifest_version("not-json"), None);
+    }
+
+    #[test]
+    fn firefox_xpi_migration_triggers_once_when_crossing_to_1_0_2() {
+        assert!(!should_trigger_firefox_xpi_migration(None, "1.0.1"));
+        assert!(should_trigger_firefox_xpi_migration(None, "1.0.2"));
+        assert!(should_trigger_firefox_xpi_migration(Some("1.0.0"), "1.0.2"));
+        assert!(should_trigger_firefox_xpi_migration(Some("1.0.1"), "1.0.2"));
+        assert!(!should_trigger_firefox_xpi_migration(Some("1.0.2"), "1.0.3"));
+        assert!(!should_trigger_firefox_xpi_migration(Some("1.0.3"), "1.0.3"));
     }
 }

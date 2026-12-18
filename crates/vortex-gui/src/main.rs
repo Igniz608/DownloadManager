@@ -23,8 +23,8 @@ use vortex_core::ipc_server::{
     BrowserKind, bundled_extension_version, is_edge_store_extension_suppressed,
     open_browser_extensions_page, open_edge_store_listing, open_firefox_xpi_installer,
     register_browser_native_host_for, register_magnet_protocol_handler, resolve_extension_dir,
-    resolve_firefox_xpi_path, spawn_ipc_server, sync_registered_browser_extensions,
-    unregister_browser_integration,
+    resolve_firefox_xpi_path, should_trigger_firefox_xpi_migration, spawn_ipc_server,
+    sync_registered_browser_extensions, unregister_browser_integration,
 };
 use vortex_core::manager::{DownloadManager, is_torrent_request};
 use vortex_core::model::NewDownloadRequest;
@@ -323,11 +323,31 @@ fn main() -> eframe::Result<()> {
                 let synced = sync_registered_browser_extensions(&gui_exe).unwrap_or_default();
                 manager.settings.write().last_synced_extension_version = Some(bundled_ver.clone());
                 let _ = manager.save_current_settings();
+
+                let firefox_synced = synced
+                    .iter()
+                    .any(|s| s.to_ascii_lowercase().contains("firefox"));
+                let triggered_xpi = if firefox_synced
+                    && should_trigger_firefox_xpi_migration(prev_ver.as_deref(), &bundled_ver)
+                    && resolve_firefox_xpi_path(Some(&gui_exe)).is_some()
+                {
+                    open_firefox_xpi_installer(Some(&gui_exe)).is_ok()
+                } else {
+                    false
+                };
+
                 if prev_ver.is_some() && !synced.is_empty() {
-                    manager.push_notice(format!(
-                        "Extensão VortexDL v{bundled_ver} sincronizada automaticamente ({}).",
-                        synced.join(", ")
-                    ));
+                    if triggered_xpi {
+                        manager.push_notice(format!(
+                            "Extensão VortexDL v{bundled_ver} sincronizada ({}). Confirme 'Adicionar' no Firefox/Zen para ativar o auto-update.",
+                            synced.join(", ")
+                        ));
+                    } else {
+                        manager.push_notice(format!(
+                            "Extensão VortexDL v{bundled_ver} sincronizada automaticamente ({}).",
+                            synced.join(", ")
+                        ));
+                    }
                 }
             }
         }

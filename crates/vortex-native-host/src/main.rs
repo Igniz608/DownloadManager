@@ -323,6 +323,13 @@ fn run_ytdlp_probe_headless(
     single_video: bool,
     include_cookie: bool,
 ) -> Result<Value, String> {
+    let trimmed_url = url.trim();
+    let low_url = trimmed_url.to_ascii_lowercase();
+    if !(low_url.starts_with("http://") || low_url.starts_with("https://"))
+        || trimmed_url.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+    {
+        return Err("URL inválida para probe de mídia".to_string());
+    }
     let mut cmd = Command::new(yt_dlp);
     #[cfg(windows)]
     {
@@ -352,7 +359,7 @@ fn run_ytdlp_probe_headless(
         }
     }
 
-    cmd.arg(url);
+    cmd.arg("--").arg(trimmed_url);
     cmd.stdin(Stdio::null());
 
     let out = cmd

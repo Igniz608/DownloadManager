@@ -179,6 +179,26 @@ fn ps_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+pub fn validate_update_asset_url(raw: &str) -> Result<()> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| anyhow!("URL de atualização inválida."))?;
+    if parsed.scheme() != "https" {
+        return Err(anyhow!("URL de atualização deve usar HTTPS."));
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return Err(anyhow!("URL de atualização sem host válido."));
+    };
+    let trusted = host == "github.com"
+        || host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com"
+        || host == "codeload.github.com"
+        || host.ends_with(".githubusercontent.com")
+        || host.ends_with(".github.com");
+    if !trusted {
+        return Err(anyhow!("Host de atualização não confiável: {host}"));
+    }
+    Ok(())
+}
+
 pub async fn download_and_launch_update<F>(
     client: &Client,
     info: &ReleaseUpdateInfo,
@@ -202,11 +222,14 @@ where
         return Ok(UpdateLaunchOutcome::OpenBrowser(info.html_url.clone()));
     };
 
+    validate_update_asset_url(&asset.download_url)?;
+
     let update_dir = std::env::temp_dir().join("VortexDL-Update");
     let _ = tokio::fs::remove_dir_all(&update_dir).await;
     tokio::fs::create_dir_all(&update_dir).await?;
 
-    let asset_path = update_dir.join(&asset.name);
+    let safe_asset_name = crate::package_grabber::sanitize_filename(&asset.name);
+    let asset_path = update_dir.join(safe_asset_name);
     let dl_client = Client::builder()
         .user_agent(format!("VortexDL/{}", current_app_version()))
         .connect_timeout(std::time::Duration::from_secs(20))
@@ -271,7 +294,7 @@ if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{
     Stop-Process -Id $pidToWait -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
 }}
-Get-Process | Where-Object {{ $_.Path -and $_.Path.StartsWith($targetDir, [System.StringComparison]::OrdinalIgnoreCase) }} | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process | Where-Object {{ $_.ProcessName -in @('vortex-gui', 'vortex-native-host', 'yt-dlp', 'ffmpeg', 'ffprobe') -and $_.Path -and $_.Path.StartsWith($targetDir, [System.StringComparison]::OrdinalIgnoreCase) }} | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 Get-ChildItem -LiteralPath $srcRoot -Force | ForEach-Object {{
     if ($_.Name -ieq 'data' -or $_.Name -ieq 'portable.flag') {{ return }}
@@ -320,7 +343,7 @@ if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{
     Stop-Process -Id $pidToWait -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
 }}
-Get-Process | Where-Object {{ $_.Path -and $_.Path.StartsWith($targetDir, [System.StringComparison]::OrdinalIgnoreCase) }} | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process | Where-Object {{ $_.ProcessName -in @('vortex-gui', 'vortex-native-host', 'yt-dlp', 'ffmpeg', 'ffprobe') -and $_.Path -and $_.Path.StartsWith($targetDir, [System.StringComparison]::OrdinalIgnoreCase) }} | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 $dirArg = '/DIR=' + '"' + $targetDir + '"'
 $logArg = '/LOG=' + '"' + $setupLog + '"'

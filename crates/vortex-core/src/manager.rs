@@ -106,6 +106,7 @@ pub struct DownloadManager {
     persist_notify: Arc<Notify>,
     torrent_engine: Arc<AsyncMutex<Option<Arc<TorrentEngine>>>>,
     runtime: tokio::runtime::Handle,
+    ephemeral: bool,
 }
 
 impl DownloadManager {
@@ -166,6 +167,51 @@ impl DownloadManager {
             persist_notify: Arc::new(Notify::new()),
             torrent_engine: Arc::new(AsyncMutex::new(None)),
             runtime,
+            ephemeral: false,
+        });
+
+        mgr.spawn_background_loops();
+        mgr
+    }
+
+    pub fn new_ephemeral(runtime: tokio::runtime::Handle, settings: AppSettings) -> Arc<Self> {
+        let client = build_http_client().expect("Failed to initialize HTTP client");
+        let limiter = BandwidthLimiter::new(settings.speed_limit_kbps);
+
+        let mut hist = VecDeque::with_capacity(90);
+        for _ in 0..60 {
+            hist.push_back(SpeedSample {
+                download_bps: 0,
+                upload_bps: 0,
+            });
+        }
+
+        let mgr = Arc::new(Self {
+            settings: Arc::new(RwLock::new(settings)),
+            downloads: Arc::new(RwLock::new(Vec::new())),
+            packages: Arc::new(RwLock::new(Vec::new())),
+            grabbed_links: Arc::new(RwLock::new(Vec::new())),
+            browser_resolve_queue: Arc::new(RwLock::new(VecDeque::new())),
+            active_browser_resolve_url: Arc::new(RwLock::new(None)),
+            grabber_probe_count: Arc::new(AtomicUsize::new(0)),
+            focus_grabber_requested: Arc::new(AtomicBool::new(false)),
+            repaint_cb: Arc::new(RwLock::new(None)),
+            last_progress_repaint_ms: AtomicU64::new(0),
+            epoch: std::time::Instant::now(),
+            speed_history: Arc::new(RwLock::new(hist)),
+            notifications: Arc::new(RwLock::new(VecDeque::with_capacity(20))),
+            pending_password_prompts: Arc::new(RwLock::new(Vec::new())),
+            compression_jobs: Arc::new(RwLock::new(Vec::new())),
+            compression_cancels: Arc::new(RwLock::new(HashMap::new())),
+            client,
+            limiter,
+            cancel_handles: Arc::new(RwLock::new(HashMap::new())),
+            next_task_gen: AtomicU64::new(1),
+            persist_dirty: AtomicBool::new(false),
+            persist_notify: Arc::new(Notify::new()),
+            torrent_engine: Arc::new(AsyncMutex::new(None)),
+            runtime,
+            ephemeral: true,
         });
 
         mgr.spawn_background_loops();
@@ -240,6 +286,9 @@ impl DownloadManager {
     }
 
     fn persist_now(&self) {
+        if self.ephemeral {
+            return;
+        }
         #[cfg(not(test))]
         {
             self.persist_dirty.store(false, Ordering::SeqCst);
@@ -252,6 +301,9 @@ impl DownloadManager {
     }
 
     fn schedule_persist(&self) {
+        if self.ephemeral {
+            return;
+        }
         #[cfg(not(test))]
         {
             self.persist_dirty.store(true, Ordering::Release);
@@ -426,6 +478,7 @@ impl DownloadManager {
             let save_dir = req.save_dir.unwrap_or_else(|| self.default_torrent_dir());
             return self.add_torrent_async_with_headers(&url_trimmed, save_dir, req.headers);
         }
+        let url_trimmed = crate::package_grabber::validate_http_url(&url_trimmed)?;
 
         if req.checksum.is_none() {
             if let Some(media_match) = detect_media_url(&url_trimmed) {
@@ -528,9 +581,10 @@ impl DownloadManager {
 
     fn add_media_download_with_start(
         self: &Arc<Self>,
-        req: NewMediaRequest,
+        mut req: NewMediaRequest,
         start_immediately: Option<bool>,
     ) -> Result<DownloadId> {
+        req.url = crate::package_grabber::validate_http_url(&req.url)?;
         let settings = self.settings.read().clone();
         let base_dir = req.save_dir.unwrap_or_else(|| settings.default_download_dir.clone());
         let save_dir = if settings.categorize_into_subfolders {

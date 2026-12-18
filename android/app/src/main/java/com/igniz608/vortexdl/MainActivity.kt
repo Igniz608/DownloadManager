@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -52,6 +53,7 @@ class MainActivity : ComponentActivity() {
         }
 
         VortexBridge.init(applicationContext, dataDir, defaultDlDir)
+        AndroidMediaEngine.initAsync(applicationContext)
         requestNotificationPermissionIfNeeded()
         handleIncomingIntent(intent)
 
@@ -111,6 +113,12 @@ fun VortexAndroidApp(
     val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var snapshot by remember { mutableStateOf(VortexBridge.fetchSnapshot()) }
+    val mediaItems by AndroidMediaEngine.items.collectAsState()
+    val combinedDownloads = remember(snapshot.downloads, mediaItems) {
+        mediaItems.map { it.toDownloadDto() } + snapshot.downloads
+    }
+    val combinedActiveCount = snapshot.activeCount + mediaItems.count { it.isActive }
+    val combinedSpeedBps = snapshot.totalDownloadBps + mediaItems.filter { it.isActive }.sumOf { it.speedBps }
     var showAddDialog by remember { mutableStateOf(false) }
     var addUrlInput by remember { mutableStateOf("") }
     var addFilenameInput by remember { mutableStateOf("") }
@@ -119,7 +127,7 @@ fun VortexAndroidApp(
 
     LaunchedEffect(sharedUrl) {
         if (!sharedUrl.isNullOrBlank()) {
-            addUrlInput = sharedUrl
+            addUrlInput = AndroidMediaEngine.extractFirstUrl(sharedUrl)
             addFilenameInput = ""
             showAddDialog = true
             onConsumeSharedUrl()
@@ -130,7 +138,7 @@ fun VortexAndroidApp(
         while (true) {
             val next = VortexBridge.fetchSnapshot()
             snapshot = next
-            if (next.activeCount > 0) {
+            if (next.activeCount > 0 || AndroidMediaEngine.activeCount() > 0) {
                 DownloadForegroundService.ensureStarted(context)
             }
             delay(500L)
@@ -144,7 +152,7 @@ fun VortexAndroidApp(
                     Column {
                         Text("VortexDL", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "${snapshot.activeCount} ativo(s) • ${formatSpeed(snapshot.totalDownloadBps)}",
+                            text = "$combinedActiveCount ativo(s) • ${formatSpeed(combinedSpeedBps)}",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -185,7 +193,7 @@ fun VortexAndroidApp(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Default.Download, contentDescription = null) },
-                    label = { Text("Downloads (${snapshot.downloads.size})") }
+                    label = { Text("Downloads (${combinedDownloads.size})") }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
@@ -234,13 +242,31 @@ fun VortexAndroidApp(
 
             when (selectedTab) {
                 0 -> DownloadsTab(
-                    downloads = snapshot.downloads,
-                    onPause = { VortexBridge.pauseDownload(it) },
-                    onResume = {
-                        DownloadForegroundService.ensureStarted(context)
-                        VortexBridge.resumeDownload(it)
+                    downloads = combinedDownloads,
+                    onPause = { id ->
+                        if (AndroidMediaEngine.isMediaId(id)) {
+                            AndroidMediaEngine.cancelOrRemove(id, false)
+                        } else {
+                            VortexBridge.pauseDownload(id)
+                        }
                     },
-                    onPriority = { id, delta -> VortexBridge.adjustPriority(id, delta) },
+                    onResume = { id ->
+                        DownloadForegroundService.ensureStarted(context)
+                        if (AndroidMediaEngine.isMediaId(id)) {
+                            val item = mediaItems.find { it.id == id }
+                            if (item != null) {
+                                AndroidMediaEngine.cancelOrRemove(id, false)
+                                AndroidMediaEngine.startMediaDownload(context, item.url, item.saveDir)
+                            }
+                        } else {
+                            VortexBridge.resumeDownload(id)
+                        }
+                    },
+                    onPriority = { id, delta ->
+                        if (!AndroidMediaEngine.isMediaId(id)) {
+                            VortexBridge.adjustPriority(id, delta)
+                        }
+                    },
                     onDeleteRequest = { deleteTarget = it },
                     onOpenFile = { item -> openDownloadedFile(context, item.filePath) }
                 )
@@ -297,14 +323,22 @@ fun VortexAndroidApp(
             confirmButton = {
                 Button(
                     onClick = {
-                        if (addUrlInput.isNotBlank()) {
+                        val cleaned = AndroidMediaEngine.extractFirstUrl(addUrlInput)
+                        if (cleaned.isNotBlank()) {
                             DownloadForegroundService.ensureStarted(context)
-                            VortexBridge.addDownload(
-                                addUrlInput.trim(),
-                                addFilenameInput.trim().ifEmpty { null },
-                                null,
-                                addConnections
-                            )
+                            val hint = addFilenameInput.trim().ifEmpty { null }
+                            if (AndroidMediaEngine.isMediaUrl(cleaned)) {
+                                val dlDir = VortexBridge.fetchSettings().defaultDownloadDir
+                                    .ifBlank {
+                                        File(
+                                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                                            "VortexDL"
+                                        ).absolutePath
+                                    }
+                                AndroidMediaEngine.startMediaDownload(context, cleaned, dlDir, hint)
+                            } else {
+                                VortexBridge.addDownload(cleaned, hint, null, addConnections)
+                            }
                             showAddDialog = false
                         }
                     }
@@ -337,7 +371,11 @@ fun VortexAndroidApp(
             confirmButton = {
                 Button(
                     onClick = {
-                        VortexBridge.removeDownload(target.id, deleteFromDisk)
+                        if (AndroidMediaEngine.isMediaId(target.id)) {
+                            AndroidMediaEngine.cancelOrRemove(target.id, deleteFromDisk)
+                        } else {
+                            VortexBridge.removeDownload(target.id, deleteFromDisk)
+                        }
                         deleteTarget = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
@@ -431,13 +469,16 @@ private fun DownloadsTab(
                     ) {
                         if (item.isFinished) {
                             TextButton(onClick = { onOpenFile(item) }) {
-                                Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Abrir")
                             }
                         } else if (item.isActive) {
                             IconButton(onClick = { onPause(item.id) }) {
-                                Icon(Icons.Default.Pause, contentDescription = "Pausar")
+                                Icon(
+                                    if (AndroidMediaEngine.isMediaId(item.id)) Icons.Default.Stop else Icons.Default.Pause,
+                                    contentDescription = if (AndroidMediaEngine.isMediaId(item.id)) "Cancelar" else "Pausar"
+                                )
                             }
                         } else {
                             IconButton(onClick = { onResume(item.id) }) {
@@ -445,11 +486,13 @@ private fun DownloadsTab(
                             }
                         }
 
-                        IconButton(onClick = { onPriority(item.id, 1) }) {
-                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Aumentar prioridade")
-                        }
-                        IconButton(onClick = { onPriority(item.id, -1) }) {
-                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Diminuir prioridade")
+                        if (!AndroidMediaEngine.isMediaId(item.id)) {
+                            IconButton(onClick = { onPriority(item.id, 1) }) {
+                                Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Aumentar prioridade")
+                            }
+                            IconButton(onClick = { onPriority(item.id, -1) }) {
+                                Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Diminuir prioridade")
+                            }
                         }
                         IconButton(onClick = { onDeleteRequest(item) }) {
                             Icon(Icons.Default.DeleteOutline, contentDescription = "Remover")
@@ -536,6 +579,8 @@ private fun LinkGrabberTab(
 
 @Composable
 private fun SettingsTab() {
+    val context = LocalContext.current
+    val mediaState by AndroidMediaEngine.state.collectAsState()
     var settings by remember { mutableStateOf(VortexBridge.fetchSettings()) }
     var downloadDir by remember { mutableStateOf(settings.defaultDownloadDir) }
     var maxConcurrent by remember { mutableIntStateOf(settings.maxConcurrentDownloads) }
@@ -549,6 +594,39 @@ private fun SettingsTab() {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("Motor de Mídia (yt-dlp + FFmpeg)", fontWeight = FontWeight.SemiBold)
+                val statusText = when {
+                    mediaState.initializing -> "Inicializando componentes embutidos..."
+                    mediaState.ready -> "Pronto • yt-dlp ${mediaState.version ?: "embutido"} + FFmpeg"
+                    mediaState.error != null -> "Erro: ${mediaState.error}"
+                    else -> "Aguardando inicialização..."
+                }
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (mediaState.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                mediaState.lastUpdateMessage?.let { msg ->
+                    Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                }
+                OutlinedButton(
+                    onClick = { AndroidMediaEngine.updateYtDlp(context) },
+                    enabled = !mediaState.updating && !mediaState.initializing
+                ) {
+                    Text(if (mediaState.updating) "Atualizando..." else "Atualizar yt-dlp")
+                }
+            }
+        }
         OutlinedTextField(
             value = downloadDir,
             onValueChange = { downloadDir = it },

@@ -21,9 +21,11 @@ data class DownloadDto(
     val connections: Int,
     val isActive: Boolean,
     val isFinished: Boolean,
+    val overrideProgress: Float? = null,
 ) {
     val progress: Float
         get() {
+            overrideProgress?.let { return it.coerceIn(0f, 1f) }
             val total = totalBytes ?: return if (isFinished) 1f else 0f
             return if (total > 0L) (downloadedBytes.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
         }

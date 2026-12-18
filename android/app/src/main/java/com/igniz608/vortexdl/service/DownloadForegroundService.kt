@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.igniz608.vortexdl.MainActivity
+import com.igniz608.vortexdl.core.AndroidMediaEngine
 import com.igniz608.vortexdl.core.VortexBridge
 import com.igniz608.vortexdl.core.formatSpeed
 import kotlinx.coroutines.CoroutineScope
@@ -38,12 +39,14 @@ class DownloadForegroundService : Service() {
                 var idleTicks = 0
                 while (isActive) {
                     val snap = VortexBridge.fetchSnapshot()
-                    if (snap.activeCount > 0) {
+                    val totalActive = snap.activeCount + AndroidMediaEngine.activeCount()
+                    val totalSpeed = snap.totalDownloadBps + AndroidMediaEngine.totalSpeedBps()
+                    if (totalActive > 0) {
                         idleTicks = 0
                         val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                         mgr.notify(
                             NOTIFICATION_ID,
-                            buildNotification(snap.activeCount, snap.totalDownloadBps)
+                            buildNotification(totalActive, totalSpeed)
                         )
                     } else {
                         idleTicks++

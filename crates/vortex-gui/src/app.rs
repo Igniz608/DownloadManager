@@ -877,21 +877,112 @@ impl VortexApp {
     }
 
     fn build_diagnostic_report(&self, ctx: &egui::Context) -> String {
-        let (theme, settings_ui_style) = {
-            let s = self.manager.settings.read();
-            (s.theme.clone(), s.ui_style)
-        };
+        let settings = self.manager.settings.read().clone();
+        let snap = self.manager.snapshot();
         let data_dir = vortex_core::state::app_data_dir();
         let settings_file = vortex_core::state::settings_path();
         let settings_meta = std::fs::metadata(&settings_file).ok();
         let settings_io = vortex_core::state::last_settings_io_diag();
         let window_diag = crate::taskbar::last_window_theme_diag();
         let windows_env = crate::diagnostics::collect_windows_env_diag();
-        let updater_tail = crate::diagnostics::read_updater_log_tail(12);
+        let updater_tail = crate::diagnostics::read_updater_log_tail(10);
         let vp = ctx.content_rect();
+
+        let mut downloads_diag = crate::diagnostics::DownloadsEngineDiag {
+            total: snap.downloads.len(),
+            packages_count: snap.packages.len(),
+            max_concurrent: settings.max_concurrent_downloads,
+            default_connections: settings.default_connections,
+            speed_limit_kbps: settings.speed_limit_kbps,
+            download_dir_writable: vortex_core::state::is_dir_writable(&settings.default_download_dir),
+            on_all_complete: format!("{:?}", self.post_complete.action),
+            ..Default::default()
+        };
+        let mut recent_extraction_errors = Vec::new();
+        for item in &snap.downloads {
+            match item.kind {
+                vortex_core::model::DownloadKind::Http => downloads_diag.http_count += 1,
+                vortex_core::model::DownloadKind::Media => downloads_diag.media_count += 1,
+                vortex_core::model::DownloadKind::Torrent => downloads_diag.torrent_count += 1,
+            }
+            match &item.status {
+                DownloadStatus::Probing
+                | DownloadStatus::Downloading
+                | DownloadStatus::Merging
+                | DownloadStatus::Extracting
+                | DownloadStatus::Seeding => downloads_diag.active += 1,
+                DownloadStatus::Queued => downloads_diag.queued += 1,
+                DownloadStatus::Paused => downloads_diag.paused += 1,
+                DownloadStatus::Completed => downloads_diag.completed += 1,
+                DownloadStatus::Failed(err_msg) => {
+                    downloads_diag.failed += 1;
+                    if downloads_diag.recent_errors.len() < 6 {
+                        let kind_lbl = match item.kind {
+                            vortex_core::model::DownloadKind::Http => "HTTP",
+                            vortex_core::model::DownloadKind::Media => "Media",
+                            vortex_core::model::DownloadKind::Torrent => "Torrent",
+                        };
+                        let raw = item.error.as_deref().unwrap_or(err_msg);
+                        downloads_diag.recent_errors.push(format!(
+                            "{kind_lbl}: {}",
+                            crate::diagnostics::sanitize_diagnostic_error(raw)
+                        ));
+                    }
+                }
+            }
+            if let Some(ref ext_st) = item.extraction_status {
+                let low = ext_st.to_ascii_lowercase();
+                if (low.contains("erro") || low.contains("falh") || low.contains("bloqueado"))
+                    && recent_extraction_errors.len() < 4
+                {
+                    recent_extraction_errors.push(crate::diagnostics::sanitize_diagnostic_error(ext_st));
+                }
+            }
+        }
+
+        let ffprobe_available = snap.media_tools.ffmpeg_path.as_ref().is_some_and(|p| {
+            let probe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+            std::path::Path::new(p).with_file_name(probe_name).is_file()
+        });
+        let media_extract = crate::diagnostics::MediaAndExtractorDiag {
+            yt_dlp_available: snap.media_tools.yt_dlp_path.is_some(),
+            ffmpeg_available: snap.media_tools.ffmpeg_path.is_some(),
+            ffprobe_available,
+            auto_extract: settings.auto_extract_archives,
+            extractors_detected: settings
+                .extractors
+                .iter()
+                .filter(|e| e.detected && e.enabled)
+                .map(|e| e.name.clone())
+                .collect(),
+            recent_extraction_errors,
+        };
+
+        let torrent_diag = crate::diagnostics::TorrentDiag {
+            torrent_items: downloads_diag.torrent_count,
+            seed_after_download: settings.torrent_seed_after_complete,
+            max_seed_ratio: settings.torrent_max_ratio,
+        };
+
+        let exe_hint = std::env::current_exe().ok();
+        let ext_ipc = crate::diagnostics::ExtensionIpcDiag {
+            ipc_port: settings.ipc_port,
+            bundled_extension_version: vortex_core::ipc_server::bundled_extension_version(
+                exe_hint.as_deref(),
+            ),
+            last_synced_extension_version: settings.last_synced_extension_version.clone(),
+            detected_browsers: vortex_core::ipc_server::detect_installed_browsers()
+                .into_iter()
+                .map(|b| b.kind.display_name().to_string())
+                .collect(),
+            ext_log_tail: crate::diagnostics::read_extension_log_summary(8),
+        };
+
+        let lang_str = format!("{:?}", settings.language);
 
         crate::diagnostics::build_anonymous_report(&crate::diagnostics::DiagnosticSnapshot {
             app_version: current_app_version(),
+            language: &lang_str,
             portable_mode: is_portable_mode(),
             app_data_dir: &data_dir,
             settings_path: &settings_file,
@@ -899,11 +990,15 @@ impl VortexApp {
             settings_bytes: settings_meta.map(|m| m.len()),
             settings_dir_writable: vortex_core::state::is_dir_writable(&data_dir),
             settings_io: &settings_io,
+            downloads: &downloads_diag,
+            media_extract: &media_extract,
+            torrent: &torrent_diag,
+            extension_ipc: &ext_ipc,
             boot_ui_style: self.boot_ui_style,
-            settings_ui_style,
+            settings_ui_style: settings.ui_style,
             active_ui_style: crate::glass::active_ui_style(ctx),
             egui_theme: ctx.theme(),
-            theme: &theme,
+            theme: &settings.theme,
             reapply_frames_remaining: self.window_theme_reapply_frames,
             pixels_per_point: ctx.pixels_per_point(),
             viewport_size: [vp.width(), vp.height()],
@@ -6911,7 +7006,7 @@ impl VortexApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Coleta apenas dados técnicos (versão do Windows, GPU/OpenGL, DWM, persistência de configurações e eventos de tema) — sem nomes de usuário, URLs ou arquivos pessoais.",
+                        "Coleta dados técnicos anônimos de todo o sistema (downloads/erros de rede, motor de mídia, extratores, torrents, extensão/IPC, sistema/GPU e interface) — sem nomes de usuário, cookies, URLs privadas ou arquivos pessoais.",
                     )
                     .small()
                     .color(to_c32(theme.text_muted)),

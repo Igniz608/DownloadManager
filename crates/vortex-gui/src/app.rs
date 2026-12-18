@@ -3163,7 +3163,16 @@ impl VortexApp {
                         {
                             check_changed = true;
                         }
-                        let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                        let badge_sense = if item.status == DownloadStatus::Completed
+                            && item.file_path.exists()
+                        {
+                            Sense::drag()
+                        } else {
+                            Sense::hover()
+                        };
+                        let (badge_rect, badge_resp) =
+                            ui.allocate_exact_size(Vec2::splat(26.0), badge_sense);
+                        attach_file_drag(badge_resp, item, lang, false);
                         let badge_bg = if item.status.is_finished() {
                             pal.recessed
                         } else {
@@ -3203,19 +3212,16 @@ impl VortexApp {
                                 theme,
                             );
                         }
-                        if ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(&item.filename)
-                                        .strong()
-                                        .color(pal.text_primary),
-                                )
-                                .truncate()
-                                .sense(Sense::click()),
+                        let name_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(&item.filename)
+                                    .strong()
+                                    .color(pal.text_primary),
                             )
-                            .on_hover_text(&item.filename)
-                            .clicked()
-                        {
+                            .truncate()
+                            .sense(Sense::click_and_drag()),
+                        );
+                        if attach_file_drag(name_resp, item, lang, true).clicked() {
                             toggle_select = true;
                         }
                     };
@@ -3835,19 +3841,16 @@ impl VortexApp {
                                     theme,
                                 );
                             }
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(&item.filename)
-                                            .strong()
-                                            .color(to_c32(theme.text_primary)),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
+                            let name_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.filename)
+                                        .strong()
+                                        .color(to_c32(theme.text_primary)),
                                 )
-                                .on_hover_text(&item.filename)
-                                .clicked()
-                            {
+                                .truncate()
+                                .sense(Sense::click_and_drag()),
+                            );
+                            if attach_file_drag(name_resp, item, lang, true).clicked() {
                                 toggle_select = true;
                             }
                         },
@@ -3883,17 +3886,15 @@ impl VortexApp {
                                 }
                             }
                             pill(ui, tr_category(lang, item.category), to_c32(theme.accent), theme);
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(&item.filename)
-                                            .strong()
-                                            .color(to_c32(theme.text_primary)),
-                                    )
-                                    .sense(Sense::click()),
+                            let name_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.filename)
+                                        .strong()
+                                        .color(to_c32(theme.text_primary)),
                                 )
-                                .clicked()
-                            {
+                                .sense(Sense::click_and_drag()),
+                            );
+                            if attach_file_drag(name_resp, item, lang, true).clicked() {
                                 self.selected_id = if is_selected { None } else { Some(item.id) };
                             }
                             if let (Some(idx), Some(total)) = (item.part_index, item.part_total) {
@@ -8986,6 +8987,35 @@ fn danger_outline_button(
             Color32::from_rgba_unmultiplied(err_c.r(), err_c.g(), err_c.b(), 110),
         )),
     )
+}
+
+fn attach_file_drag(
+    resp: egui::Response,
+    item: &DownloadItem,
+    lang: crate::i18n::ResolvedLang,
+    show_filename_tooltip: bool,
+) -> egui::Response {
+    let can_drag = item.status == DownloadStatus::Completed && item.file_path.exists();
+    if !can_drag {
+        return if show_filename_tooltip {
+            resp.on_hover_text(&item.filename)
+        } else {
+            resp
+        };
+    }
+    let hint = tr(lang, "Arraste para enviar ou copiar o arquivo");
+    let tip = if show_filename_tooltip {
+        format!("{}\n{hint}", item.filename)
+    } else {
+        hint.to_string()
+    };
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text(tip);
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        crate::taskbar::start_os_file_drag(&item.file_path);
+    }
+    resp
 }
 
 fn styled_button(ui: &mut Ui, text: impl Into<String>, theme: &ThemeConfig) -> egui::Response {

@@ -367,6 +367,12 @@ pub fn tr(lang: ResolvedLang, pt: &'static str) -> &'static str {
         (ResolvedLang::Es, "Definir ou alterar senha de extração") => {
             "Definir o cambiar contraseña de extracción"
         }
+        (ResolvedLang::En, "Arraste para enviar ou copiar o arquivo") => {
+            "Drag to send or copy this file"
+        }
+        (ResolvedLang::Es, "Arraste para enviar ou copiar o arquivo") => {
+            "Arrastra para enviar o copiar este archivo"
+        }
         (ResolvedLang::En, "Informar Senha") => "Enter Password",
         (ResolvedLang::Es, "Informar Senha") => "Ingresar Contraseña",
         (ResolvedLang::En, "Limpar") => "Clear",

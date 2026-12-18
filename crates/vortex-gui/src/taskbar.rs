@@ -561,6 +561,291 @@ pub fn apply_main_window_theme(_theme: &ThemeConfig, _borderless_glass: bool) ->
     true
 }
 
+#[cfg(windows)]
+fn normalize_drag_path_for_shell(path: &std::path::Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = abs.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+/// Initiates an OS-level OLE file drag-and-drop (`DoDragDrop`) so the user
+/// can drag a completed download directly into Explorer, browsers, or chat apps.
+pub fn start_os_file_drag(path: &std::path::Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+    #[cfg(windows)]
+    {
+        if !path.exists() {
+            return false;
+        }
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        const S_OK: i32 = 0;
+        const E_NOINTERFACE: i32 = -2147467262; // 0x80004002
+        const DRAGDROP_S_DROP: i32 = 0x0004_0100;
+        const DRAGDROP_S_CANCEL: i32 = 0x0004_0101;
+        const DRAGDROP_S_USEDEFAULTCURSORS: i32 = 0x0004_0102;
+        const MK_LBUTTON: u32 = 0x0001;
+        const DROPEFFECT_COPY: u32 = 1;
+        const DROPEFFECT_LINK: u32 = 4;
+
+        const IID_IUNKNOWN: Guid = Guid {
+            data1: 0x0000_0000,
+            data2: 0x0000,
+            data3: 0x0000,
+            data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+        };
+        const IID_IDROP_SOURCE: Guid = Guid {
+            data1: 0x0000_0121,
+            data2: 0x0000,
+            data3: 0x0000,
+            data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+        };
+        const IID_IDATA_OBJECT: Guid = Guid {
+            data1: 0x0000_010E,
+            data2: 0x0000,
+            data3: 0x0000,
+            data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+        };
+        const IID_ISHELL_FOLDER: Guid = Guid {
+            data1: 0x0002_14E6,
+            data2: 0x0000,
+            data3: 0x0000,
+            data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+        };
+
+        #[repr(C)]
+        struct IUnknownVtbl {
+            query_interface:
+                unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+        }
+
+        #[repr(C)]
+        struct IShellFolder {
+            vtbl: *const IShellFolderVtbl,
+        }
+
+        #[repr(C)]
+        struct IShellFolderVtbl {
+            query_interface:
+                unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            parse_display_name: *const c_void,
+            enum_objects: *const c_void,
+            bind_to_object: *const c_void,
+            bind_to_storage: *const c_void,
+            compare_ids: *const c_void,
+            create_view_object: *const c_void,
+            get_attributes_of: *const c_void,
+            get_ui_object_of: unsafe extern "system" fn(
+                *mut IShellFolder,
+                isize,
+                u32,
+                *const *const c_void,
+                *const Guid,
+                *mut u32,
+                *mut *mut c_void,
+            ) -> i32,
+            get_display_name_of: *const c_void,
+            set_name_of: *const c_void,
+        }
+
+        #[repr(C)]
+        struct DropSourceVtbl {
+            query_interface:
+                unsafe extern "system" fn(*mut DropSourceObj, *const Guid, *mut *mut c_void) -> i32,
+            add_ref: unsafe extern "system" fn(*mut DropSourceObj) -> u32,
+            release: unsafe extern "system" fn(*mut DropSourceObj) -> u32,
+            query_continue_drag: unsafe extern "system" fn(*mut DropSourceObj, i32, u32) -> i32,
+            give_feedback: unsafe extern "system" fn(*mut DropSourceObj, u32) -> i32,
+        }
+
+        #[repr(C)]
+        struct DropSourceObj {
+            vtbl: *const DropSourceVtbl,
+            ref_count: AtomicU32,
+        }
+
+        fn guid_eq(a: &Guid, b: &Guid) -> bool {
+            a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+        }
+
+        unsafe extern "system" fn ds_query_interface(
+            this: *mut DropSourceObj,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32 {
+            unsafe {
+                if ppv.is_null() || riid.is_null() {
+                    return E_NOINTERFACE;
+                }
+                let r = &*riid;
+                if guid_eq(r, &IID_IUNKNOWN) || guid_eq(r, &IID_IDROP_SOURCE) {
+                    ds_add_ref(this);
+                    *ppv = this.cast();
+                    S_OK
+                } else {
+                    *ppv = std::ptr::null_mut();
+                    E_NOINTERFACE
+                }
+            }
+        }
+
+        unsafe extern "system" fn ds_add_ref(this: *mut DropSourceObj) -> u32 {
+            unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
+        }
+
+        unsafe extern "system" fn ds_release(this: *mut DropSourceObj) -> u32 {
+            unsafe {
+                let prev = (*this).ref_count.fetch_sub(1, Ordering::Release);
+                if prev == 1 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    drop(Box::from_raw(this));
+                }
+                prev - 1
+            }
+        }
+
+        unsafe extern "system" fn ds_query_continue_drag(
+            _this: *mut DropSourceObj,
+            f_escape_pressed: i32,
+            grf_key_state: u32,
+        ) -> i32 {
+            if f_escape_pressed != 0 {
+                DRAGDROP_S_CANCEL
+            } else if (grf_key_state & MK_LBUTTON) == 0 {
+                DRAGDROP_S_DROP
+            } else {
+                S_OK
+            }
+        }
+
+        unsafe extern "system" fn ds_give_feedback(
+            _this: *mut DropSourceObj,
+            _dw_effect: u32,
+        ) -> i32 {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+
+        static DROP_SOURCE_VTBL: DropSourceVtbl = DropSourceVtbl {
+            query_interface: ds_query_interface,
+            add_ref: ds_add_ref,
+            release: ds_release,
+            query_continue_drag: ds_query_continue_drag,
+            give_feedback: ds_give_feedback,
+        };
+
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn OleInitialize(pvReserved: *mut c_void) -> i32;
+            fn OleUninitialize();
+            fn CoTaskMemFree(pv: *mut c_void);
+            fn DoDragDrop(
+                pDataObj: *mut c_void,
+                pDropSource: *mut c_void,
+                dwOKEffects: u32,
+                pdwEffect: *mut u32,
+            ) -> i32;
+        }
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHParseDisplayName(
+                pszName: *const u16,
+                pbc: *mut c_void,
+                ppidl: *mut *mut c_void,
+                sfgaoIn: u32,
+                psfgaoOut: *mut u32,
+            ) -> i32;
+            fn SHBindToParent(
+                pidl: *const c_void,
+                riid: *const Guid,
+                ppv: *mut *mut c_void,
+                ppidlLast: *mut *const c_void,
+            ) -> i32;
+        }
+
+        let norm = normalize_drag_path_for_shell(path);
+        let wide: Vec<u16> = norm.encode_utf16().chain(std::iter::once(0)).collect();
+
+        unsafe {
+            let ole_hr = OleInitialize(std::ptr::null_mut());
+            let mut pidl: *mut c_void = std::ptr::null_mut();
+            let hr = SHParseDisplayName(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut pidl,
+                0,
+                std::ptr::null_mut(),
+            );
+            if hr != S_OK || pidl.is_null() {
+                if ole_hr >= 0 {
+                    OleUninitialize();
+                }
+                return false;
+            }
+
+            let mut psf_raw: *mut c_void = std::ptr::null_mut();
+            let mut pidl_child: *const c_void = std::ptr::null();
+            let hr_bind =
+                SHBindToParent(pidl, &IID_ISHELL_FOLDER, &mut psf_raw, &mut pidl_child);
+            if hr_bind != S_OK || psf_raw.is_null() {
+                CoTaskMemFree(pidl);
+                if ole_hr >= 0 {
+                    OleUninitialize();
+                }
+                return false;
+            }
+
+            let psf: *mut IShellFolder = psf_raw.cast();
+            let mut data_obj: *mut c_void = std::ptr::null_mut();
+            let hr_ui = ((*(*psf).vtbl).get_ui_object_of)(
+                psf,
+                0,
+                1,
+                &pidl_child,
+                &IID_IDATA_OBJECT,
+                std::ptr::null_mut(),
+                &mut data_obj,
+            );
+
+            let mut ok = false;
+            if hr_ui == S_OK && !data_obj.is_null() {
+                let drop_source = Box::into_raw(Box::new(DropSourceObj {
+                    vtbl: &DROP_SOURCE_VTBL,
+                    ref_count: AtomicU32::new(1),
+                }));
+                let mut effect = 0u32;
+                let dd_hr = DoDragDrop(
+                    data_obj,
+                    drop_source.cast(),
+                    DROPEFFECT_COPY | DROPEFFECT_LINK,
+                    &mut effect,
+                );
+                ok = dd_hr == DRAGDROP_S_DROP;
+                ds_release(drop_source);
+                let unk_vtbl = *(data_obj as *const *const IUnknownVtbl);
+                ((*unk_vtbl).release)(data_obj);
+            }
+
+            let sf_vtbl = *(psf_raw as *const *const IUnknownVtbl);
+            ((*sf_vtbl).release)(psf_raw);
+            CoTaskMemFree(pidl);
+            if ole_hr >= 0 {
+                OleUninitialize();
+            }
+            ok
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +963,13 @@ mod tests {
     fn rgb_to_colorref_packs_bgr_order() {
         assert_eq!(rgb_to_colorref([0x18, 0x18, 0x25, 0xFF]), 0x0025_1818);
         assert_eq!(rgb_to_colorref([0x12, 0x34, 0x56, 0xFF]), 0x0056_3412);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_drag_path_strips_extended_prefix() {
+        let p = std::env::temp_dir();
+        let norm = normalize_drag_path_for_shell(&p);
+        assert!(!norm.starts_with(r"\\?\"), "unexpected prefix: {norm}");
     }
 }

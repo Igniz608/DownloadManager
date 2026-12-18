@@ -513,20 +513,41 @@ mod tests {
                 size: 18_000_000,
             },
             GithubAssetDto {
+                name: "VortexDL-Portable-v0.1.1-linux-x64.tar.gz".into(),
+                browser_download_url: "https://example.com/portable-linux.tar.gz".into(),
+                size: 19_000_000,
+            },
+            GithubAssetDto {
+                name: "VortexDL-v0.1.1-x86_64.AppImage".into(),
+                browser_download_url: "https://example.com/vortex.AppImage".into(),
+                size: 22_000_000,
+            },
+            GithubAssetDto {
                 name: "vortexdl-extension-chromium.zip".into(),
                 browser_download_url: "https://example.com/ext.zip".into(),
                 size: 50_000,
             },
         ];
         let (setup, portable) = select_release_assets(&assets);
-        assert_eq!(
-            setup.as_ref().map(|a| a.name.as_str()),
-            Some("VortexDL-Setup-v0.1.1-win64.exe")
-        );
-        assert_eq!(
-            portable.as_ref().map(|a| a.name.as_str()),
-            Some("VortexDL-Portable-v0.1.1-win64.zip")
-        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                setup.as_ref().map(|a| a.name.as_str()),
+                Some("VortexDL-v0.1.1-x86_64.AppImage")
+            );
+            assert_eq!(
+                portable.as_ref().map(|a| a.name.as_str()),
+                Some("VortexDL-Portable-v0.1.1-linux-x64.tar.gz")
+            );
+        } else {
+            assert_eq!(
+                setup.as_ref().map(|a| a.name.as_str()),
+                Some("VortexDL-Setup-v0.1.1-win64.exe")
+            );
+            assert_eq!(
+                portable.as_ref().map(|a| a.name.as_str()),
+                Some("VortexDL-Portable-v0.1.1-win64.zip")
+            );
+        }
     }
 
     #[cfg(windows)]

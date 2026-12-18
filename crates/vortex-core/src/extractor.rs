@@ -959,17 +959,31 @@ mod tests {
 
     #[test]
     fn clean_stem_strips_multipart_suffixes() {
-        assert_eq!(archive_stem_clean(Path::new(r"C:\dl\Game.part01.rar")), "Game");
-        assert_eq!(archive_stem_clean(Path::new(r"C:\dl\Dataset.7z.001")), "Dataset");
-        assert_eq!(archive_stem_clean(Path::new(r"C:\dl\bundle.tar.gz")), "bundle");
+        let sep = if cfg!(windows) { r"C:\dl\" } else { "/dl/" };
+        assert_eq!(
+            archive_stem_clean(Path::new(&format!("{sep}Game.part01.rar"))),
+            "Game"
+        );
+        assert_eq!(
+            archive_stem_clean(Path::new(&format!("{sep}Dataset.7z.001"))),
+            "Dataset"
+        );
+        assert_eq!(
+            archive_stem_clean(Path::new(&format!("{sep}bundle.tar.gz"))),
+            "bundle"
+        );
     }
 
     #[test]
     fn detects_builtin_extractors_on_machine() {
         let profiles = detect_default_extractors(&[]);
-        assert!(profiles.iter().any(|p| p.id == "nanazip"));
+        #[cfg(windows)]
+        {
+            assert!(profiles.iter().any(|p| p.id == "nanazip"));
+            assert!(profiles.iter().any(|p| p.id == "peazip"));
+        }
+        assert!(profiles.iter().any(|p| p.id == "7zip"));
         assert!(profiles.iter().any(|p| p.id == "winrar"));
-        assert!(profiles.iter().any(|p| p.id == "peazip"));
         assert!(profiles.iter().any(|p| p.id == "windows_native"));
     }
 

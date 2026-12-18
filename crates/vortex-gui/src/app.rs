@@ -3131,7 +3131,8 @@ impl VortexApp {
             let t = if is_selected { 0.20 } else { 0.12 };
             dl_frame = dl_frame.fill(crate::glass::glass_selected_card_fill(theme, t));
         }
-        dl_frame.show(ui, |ui| {
+        let card_resp = dl_frame
+            .show(ui, |ui| {
                 if is_silicone {
                     let pal = crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style);
                     let frac = item.progress_fraction();
@@ -4109,6 +4110,177 @@ impl VortexApp {
                             }
                         }
                     }
+                }
+            })
+            .response;
+
+        self.show_download_context_menu(
+            ui,
+            &card_resp,
+            item,
+            is_archive,
+            is_compressible_video,
+            theme,
+            ui_style,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_download_context_menu(
+        &mut self,
+        ui: &mut Ui,
+        card_resp: &egui::Response,
+        item: &DownloadItem,
+        is_archive: bool,
+        is_compressible_video: bool,
+        theme: &ThemeConfig,
+        ui_style: UiStyle,
+    ) {
+        let ctx_id = ui.make_persistent_id(("dl_ctx_menu", item.id));
+        if card_resp.contains_pointer() && ui.input(|i| i.pointer.secondary_clicked()) {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                ui.data_mut(|d| d.insert_temp(ctx_id, pos));
+            }
+            egui::Popup::open_id(ui.ctx(), ctx_id);
+        }
+
+        let pos = ui
+            .data(|d| d.get_temp::<Pos2>(ctx_id))
+            .unwrap_or_else(|| card_resp.rect.center());
+        let frame = if ui_style.is_silicone() {
+            crate::silicone::silicone_panel_frame_for_style(theme, ui_style, Margin::same(8))
+        } else {
+            crate::glass::floating_panel_frame_for_style(theme, ui_style, Margin::same(8), 10)
+        };
+
+        let lang = self.lang();
+        let file_exists = item.file_path.exists();
+        let is_printable = file_exists && crate::taskbar::is_printable_file(&item.file_path);
+
+        egui::Popup::new(ctx_id, ui.ctx().clone(), egui::PopupAnchor::Position(pos), ui.layer_id())
+            .frame(frame)
+            .width(210.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                let pal = if ui_style.is_silicone() {
+                    Some(crate::silicone::SiliconePalette::from_theme_and_style(theme, ui_style))
+                } else {
+                    None
+                };
+                let ctx_item = |ui: &mut Ui, label: &str, danger: bool| -> bool {
+                    let clicked = if let Some(ref p) = pal {
+                        let mut item_pal = p.clone();
+                        if danger {
+                            item_pal.text_primary = p.danger;
+                        }
+                        crate::silicone::silicone_dropdown_item(ui, &item_pal, label, false).clicked()
+                    } else {
+                        let rich = if danger {
+                            RichText::new(label).color(to_c32(theme.error))
+                        } else {
+                            RichText::new(label).color(to_c32(theme.text_primary))
+                        };
+                        ui.add_sized([ui.available_width(), 26.0], egui::Button::new(rich).frame(false))
+                            .clicked()
+                    };
+                    if clicked {
+                        ui.close();
+                    }
+                    clicked
+                };
+
+                // Block 1: File & Type-specific actions
+                if file_exists {
+                    if ctx_item(ui, tr(lang, "Abrir"), false) {
+                        let _ = open::that(&item.file_path);
+                    }
+                    if ctx_item(ui, tr(lang, "Abrir com..."), false) {
+                        crate::taskbar::open_file_with(&item.file_path);
+                    }
+                    if is_archive {
+                        if item.status != DownloadStatus::Extracting
+                            && ctx_item(ui, tr(lang, "Extrair"), false)
+                        {
+                            self.manager.trigger_manual_extract(item.id, None);
+                        }
+                        if ctx_item(ui, tr(lang, "Definir ou alterar senha de extração"), false) {
+                            self.pw_edit_input = item.extract_password.clone().unwrap_or_default();
+                            self.pw_edit_focus = true;
+                            self.pw_edit_show_chars = false;
+                            self.pw_edit_target = Some(PasswordEditTarget::Download {
+                                id: item.id,
+                                name: item.filename.clone(),
+                                is_finished: item.status.is_finished(),
+                            });
+                        }
+                    }
+                    if is_printable && ctx_item(ui, tr(lang, "Imprimir"), false) {
+                        if !crate::taskbar::print_file(&item.file_path) {
+                            self.manager
+                                .push_notice("Nenhum aplicativo padrão configurado para imprimir este tipo de arquivo.");
+                        }
+                    }
+                    if is_compressible_video && ctx_item(ui, tr(lang, "Comprimir vídeo"), false) {
+                        self.open_video_compress_modal(Some(item.file_path.clone()), Some(item.id));
+                    }
+                    if ctx_item(ui, tr(lang, "Mostrar na pasta"), false) {
+                        #[cfg(windows)]
+                        {
+                            let norm = item.file_path.to_string_lossy().to_string();
+                            if std::process::Command::new("explorer.exe")
+                                .arg(format!("/select,{norm}"))
+                                .spawn()
+                                .is_err()
+                            {
+                                let _ = open::that(&item.save_dir);
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = open::that(&item.save_dir);
+                        }
+                    }
+                    ui.separator();
+                }
+
+                // Block 2: Transfer & Clipboard
+                if item.status.is_active() || item.status == DownloadStatus::Queued {
+                    if ctx_item(ui, tr(lang, "Pausar"), false) {
+                        self.manager.pause_download(item.id);
+                    }
+                } else if matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed(_))
+                    && ctx_item(ui, tr(lang, "Retomar"), false)
+                {
+                    self.manager.resume_download(item.id);
+                }
+                if file_exists && ctx_item(ui, tr(lang, "Copiar caminho"), false) {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(item.file_path.to_string_lossy().to_string());
+                    }
+                }
+                if ctx_item(ui, tr(lang, "Copiar URL"), false) {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(item.url.clone());
+                    }
+                }
+
+                ui.separator();
+
+                // Block 3: Properties & Removal
+                if file_exists && ctx_item(ui, tr(lang, "Propriedades"), false) {
+                    crate::taskbar::show_file_properties(&item.file_path);
+                }
+                if ctx_item(ui, tr(lang, "Remover só da lista"), false) {
+                    self.manager.remove_download(item.id, false);
+                    self.selected_downloads.remove(&item.id);
+                    if self.selected_id == Some(item.id) {
+                        self.selected_id = None;
+                    }
+                }
+                if ctx_item(ui, tr(lang, "Excluir do disco"), true) {
+                    self.delete_confirm_target =
+                        Some(DeleteConfirmTarget::Download(make_delete_download_entry(item)));
                 }
             });
     }

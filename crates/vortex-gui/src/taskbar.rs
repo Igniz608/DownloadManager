@@ -846,6 +846,127 @@ pub fn start_os_file_drag(path: &std::path::Path) -> bool {
     }
 }
 
+pub fn is_printable_file(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "pdf"
+            | "txt"
+            | "md"
+            | "rtf"
+            | "doc"
+            | "docx"
+            | "odt"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "csv"
+            | "log"
+            | "json"
+            | "xml"
+            | "html"
+            | "htm"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "bmp"
+            | "webp"
+            | "gif"
+            | "tiff"
+    )
+}
+
+pub fn open_file_with(path: &std::path::Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let norm = normalize_drag_path_for_shell(path);
+        std::process::Command::new("rundll32.exe")
+            .args(["shell32.dll,OpenAs_RunDLL", &norm])
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        open::that(path).is_ok()
+    }
+}
+
+pub fn print_file(path: &std::path::Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> isize;
+        }
+        let norm = normalize_drag_path_for_shell(path);
+        let verb: Vec<u16> = "print\0".encode_utf16().collect();
+        let file_w: Vec<u16> = norm.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                file_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        h > 32
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("lp")
+            .arg(path)
+            .spawn()
+            .is_ok()
+    }
+}
+
+pub fn show_file_properties(path: &std::path::Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHObjectProperties(
+                hwnd: isize,
+                shopObjectType: u32,
+                pszObjectName: *const u16,
+                pszPropertyPage: *const u16,
+            ) -> i32;
+        }
+        const SHOP_FILEPATH: u32 = 0x0000_0002;
+        let norm = normalize_drag_path_for_shell(path);
+        let file_w: Vec<u16> = norm.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { SHObjectProperties(0, SHOP_FILEPATH, file_w.as_ptr(), std::ptr::null()) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = path.parent() {
+            return open::that(parent).is_ok();
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,5 +1092,16 @@ mod tests {
         let p = std::env::temp_dir();
         let norm = normalize_drag_path_for_shell(&p);
         assert!(!norm.starts_with(r"\\?\"), "unexpected prefix: {norm}");
+    }
+
+    #[test]
+    fn printable_file_detection_covers_docs_and_images_only() {
+        assert!(is_printable_file(std::path::Path::new("relatorio.pdf")));
+        assert!(is_printable_file(std::path::Path::new("texto.DOCX")));
+        assert!(is_printable_file(std::path::Path::new("notas.txt")));
+        assert!(is_printable_file(std::path::Path::new("foto.png")));
+        assert!(!is_printable_file(std::path::Path::new("video.mp4")));
+        assert!(!is_printable_file(std::path::Path::new("arquivo.zip")));
+        assert!(!is_printable_file(std::path::Path::new("setup.exe")));
     }
 }

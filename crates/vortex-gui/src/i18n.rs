@@ -373,6 +373,20 @@ pub fn tr(lang: ResolvedLang, pt: &'static str) -> &'static str {
         (ResolvedLang::Es, "Arraste para enviar ou copiar o arquivo") => {
             "Arrastra para enviar o copiar este archivo"
         }
+        (ResolvedLang::En, "Abrir com...") => "Open with...",
+        (ResolvedLang::Es, "Abrir com...") => "Abrir con...",
+        (ResolvedLang::En, "Imprimir") => "Print",
+        (ResolvedLang::Es, "Imprimir") => "Imprimir",
+        (ResolvedLang::En, "Mostrar na pasta") => "Show in folder",
+        (ResolvedLang::Es, "Mostrar na pasta") => "Mostrar en carpeta",
+        (ResolvedLang::En, "Copiar caminho") => "Copy path",
+        (ResolvedLang::Es, "Copiar caminho") => "Copiar ruta",
+        (ResolvedLang::En, "Copiar URL") => "Copy URL",
+        (ResolvedLang::Es, "Copiar URL") => "Copiar URL",
+        (ResolvedLang::En, "Propriedades") => "Properties",
+        (ResolvedLang::Es, "Propriedades") => "Propiedades",
+        (ResolvedLang::En, "Extrair") => "Extract",
+        (ResolvedLang::Es, "Extrair") => "Extraer",
         (ResolvedLang::En, "Informar Senha") => "Enter Password",
         (ResolvedLang::Es, "Informar Senha") => "Ingresar Contraseña",
         (ResolvedLang::En, "Limpar") => "Clear",

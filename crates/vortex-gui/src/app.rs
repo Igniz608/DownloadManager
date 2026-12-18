@@ -2712,44 +2712,58 @@ impl VortexApp {
         let ui_style = crate::glass::active_ui_style(ui.ctx());
         let is_silicone = ui_style.is_silicone();
 
-        if !ui.ctx().egui_wants_keyboard_input() {
+        let text_edit_focused = ui
+            .ctx()
+            .memory(|m| m.focused())
+            .is_some_and(|fid| egui::TextEdit::load_state(ui.ctx(), fid).is_some());
+        if !text_edit_focused {
             let (copy_pressed, cut_pressed) = ui.input(|i| {
+                let ev_copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+                let ev_cut = i.events.iter().any(|e| matches!(e, egui::Event::Cut));
                 (
-                    i.modifiers.command && i.key_pressed(egui::Key::C),
-                    i.modifiers.command && i.key_pressed(egui::Key::X),
+                    ev_copy || (i.modifiers.command && i.key_pressed(egui::Key::C)),
+                    ev_cut || (i.modifiers.command && i.key_pressed(egui::Key::X)),
                 )
             });
             if copy_pressed || cut_pressed {
-                let mut paths: Vec<PathBuf> = if !self.selected_downloads.is_empty() {
+                let selected_items: Vec<&DownloadItem> = if !self.selected_downloads.is_empty() {
                     snap.downloads
                         .iter()
-                        .filter(|d| self.selected_downloads.contains(&d.id) && d.file_path.exists())
-                        .map(|d| d.file_path.clone())
+                        .filter(|d| self.selected_downloads.contains(&d.id))
                         .collect()
                 } else if let Some(sel_id) = self.selected_id {
                     snap.downloads
                         .iter()
-                        .find(|d| d.id == sel_id && d.file_path.exists())
-                        .map(|d| vec![d.file_path.clone()])
-                        .unwrap_or_default()
+                        .filter(|d| d.id == sel_id)
+                        .collect()
                 } else {
                     Vec::new()
                 };
-                paths.dedup();
-                if !paths.is_empty() && crate::taskbar::copy_files_to_clipboard(&paths, cut_pressed) {
-                    let count = paths.len();
-                    let msg = if cut_pressed {
-                        if count == 1 {
-                            "1 arquivo recortado — cole no Explorador para mover.".to_string()
+                if !selected_items.is_empty() {
+                    let mut paths: Vec<PathBuf> = selected_items
+                        .iter()
+                        .filter(|d| d.file_path.exists())
+                        .map(|d| d.file_path.clone())
+                        .collect();
+                    paths.dedup();
+                    if paths.is_empty() {
+                        self.manager
+                            .push_notice("Arquivo selecionado não encontrado no disco.");
+                    } else if crate::taskbar::copy_files_to_clipboard(&paths, cut_pressed) {
+                        let count = paths.len();
+                        let msg = if cut_pressed {
+                            if count == 1 {
+                                "1 arquivo recortado — cole no Explorador para mover.".to_string()
+                            } else {
+                                format!("{count} arquivos recortados — cole no Explorador para mover.")
+                            }
+                        } else if count == 1 {
+                            "1 arquivo copiado para a área de transferência.".to_string()
                         } else {
-                            format!("{count} arquivos recortados — cole no Explorador para mover.")
-                        }
-                    } else if count == 1 {
-                        "1 arquivo copiado para a área de transferência.".to_string()
-                    } else {
-                        format!("{count} arquivos copiados para a área de transferência.")
-                    };
-                    self.manager.push_notice(msg);
+                            format!("{count} arquivos copiados para a área de transferência.")
+                        };
+                        self.manager.push_notice(msg);
+                    }
                 }
             }
         }

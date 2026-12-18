@@ -2711,6 +2711,48 @@ impl VortexApp {
         let lang = self.lang();
         let ui_style = crate::glass::active_ui_style(ui.ctx());
         let is_silicone = ui_style.is_silicone();
+
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let (copy_pressed, cut_pressed) = ui.input(|i| {
+                (
+                    i.modifiers.command && i.key_pressed(egui::Key::C),
+                    i.modifiers.command && i.key_pressed(egui::Key::X),
+                )
+            });
+            if copy_pressed || cut_pressed {
+                let mut paths: Vec<PathBuf> = if !self.selected_downloads.is_empty() {
+                    snap.downloads
+                        .iter()
+                        .filter(|d| self.selected_downloads.contains(&d.id) && d.file_path.exists())
+                        .map(|d| d.file_path.clone())
+                        .collect()
+                } else if let Some(sel_id) = self.selected_id {
+                    snap.downloads
+                        .iter()
+                        .find(|d| d.id == sel_id && d.file_path.exists())
+                        .map(|d| vec![d.file_path.clone()])
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                paths.dedup();
+                if !paths.is_empty() && crate::taskbar::copy_files_to_clipboard(&paths, cut_pressed) {
+                    let count = paths.len();
+                    let msg = if cut_pressed {
+                        if count == 1 {
+                            "1 arquivo recortado — cole no Explorador para mover.".to_string()
+                        } else {
+                            format!("{count} arquivos recortados — cole no Explorador para mover.")
+                        }
+                    } else if count == 1 {
+                        "1 arquivo copiado para a área de transferência.".to_string()
+                    } else {
+                        format!("{count} arquivos copiados para a área de transferência.")
+                    };
+                    self.manager.push_notice(msg);
+                }
+            }
+        }
         if theme.show_speed_graph && !is_silicone {
             render_speed_sparkline(ui, snap, theme);
             ui.add_space(10.0);
@@ -4312,6 +4354,18 @@ impl VortexApp {
                         && ctx_item(ui, tr(lang, "Retomar"), false)
                     {
                         self.manager.resume_download(item.id);
+                    }
+                    if file_exists && ctx_item(ui, tr(lang, "Copiar arquivo (Ctrl+C)"), false) {
+                        if crate::taskbar::copy_files_to_clipboard(&[item.file_path.clone()], false) {
+                            self.manager
+                                .push_notice("1 arquivo copiado para a área de transferência.");
+                        }
+                    }
+                    if file_exists && ctx_item(ui, tr(lang, "Recortar arquivo (Ctrl+X)"), false) {
+                        if crate::taskbar::copy_files_to_clipboard(&[item.file_path.clone()], true) {
+                            self.manager
+                                .push_notice("1 arquivo recortado — cole no Explorador para mover.");
+                        }
                     }
                     if file_exists && ctx_item(ui, tr(lang, "Copiar caminho"), false) {
                         if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -9271,10 +9325,52 @@ fn attach_file_drag(
         hint.to_string()
     };
     let resp = resp
-        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip);
-    if resp.drag_started_by(egui::PointerButton::Primary) {
-        crate::taskbar::start_os_file_drag(&item.file_path);
+
+    let drag_key = egui::Id::NULL.with("vortex_os_drag_pending");
+    let cooldown_key = egui::Id::NULL.with("vortex_os_drag_last_time");
+    let now = resp.ctx.input(|i| i.time);
+
+    if resp.contains_pointer() && resp.ctx.input(|i| i.pointer.primary_pressed()) {
+        if let Some(pos) = resp.ctx.input(|i| i.pointer.interact_pos()) {
+            resp.ctx.data_mut(|d| d.insert_temp(drag_key, (resp.id, pos)));
+        }
+    }
+
+    let mut trigger_drag = resp.drag_started_by(egui::PointerButton::Primary);
+    if !trigger_drag && resp.ctx.input(|i| i.pointer.primary_down()) {
+        if let Some((pending_id, orig)) = resp.ctx.data(|d| d.get_temp::<(egui::Id, Pos2)>(drag_key)) {
+            if pending_id == resp.id {
+                if let Some(cur) = resp.ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())) {
+                    if cur.distance(orig) >= 4.0 {
+                        trigger_drag = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !resp.ctx.input(|i| i.pointer.primary_down()) {
+        if let Some((pending_id, _)) = resp.ctx.data(|d| d.get_temp::<(egui::Id, Pos2)>(drag_key)) {
+            if pending_id == resp.id {
+                resp.ctx.data_mut(|d| d.remove::<(egui::Id, Pos2)>(drag_key));
+            }
+        }
+    }
+
+    if trigger_drag {
+        let last_t = resp
+            .ctx
+            .data(|d| d.get_temp::<f64>(cooldown_key))
+            .unwrap_or(-10.0);
+        if now - last_t > 0.25 {
+            resp.ctx.data_mut(|d| {
+                d.remove::<(egui::Id, Pos2)>(drag_key);
+                d.insert_temp(cooldown_key, now);
+            });
+            crate::taskbar::start_os_file_drag(&item.file_path);
+        }
     }
     resp
 }

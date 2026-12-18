@@ -885,15 +885,158 @@ pub fn open_file_with(path: &std::path::Path) -> bool {
     }
     #[cfg(windows)]
     {
+        #[repr(C)]
+        struct OpenAsInfo {
+            pcsz_file: *const u16,
+            pcsz_class: *const u16,
+            oaif_in_flags: u32,
+        }
+        const OAIF_ALLOW_REGISTRATION: u32 = 0x0000_0001;
+        const OAIF_REGISTER_EXT: u32 = 0x0000_0002;
+        const OAIF_EXEC: u32 = 0x0000_0004;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHOpenWithDialog(hwndParent: isize, poainfo: *const OpenAsInfo) -> i32;
+        }
+
         let norm = normalize_drag_path_for_shell(path);
-        std::process::Command::new("rundll32.exe")
-            .args(["shell32.dll,OpenAs_RunDLL", &norm])
-            .spawn()
-            .is_ok()
+        let file_w: Vec<u16> = norm.encode_utf16().chain(std::iter::once(0)).collect();
+        let info = OpenAsInfo {
+            pcsz_file: file_w.as_ptr(),
+            pcsz_class: std::ptr::null(),
+            oaif_in_flags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC,
+        };
+        let hr = unsafe { SHOpenWithDialog(0, &info) };
+        hr >= 0 || hr == -2147023673 // HRESULT_FROM_WIN32(ERROR_CANCELLED)
     }
     #[cfg(not(windows))]
     {
         open::that(path).is_ok()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn build_cf_hdrop_payload(paths: &[String]) -> Vec<u8> {
+    // DROPFILES struct = 20 bytes: pFiles(u32=20), pt.x(i32=0), pt.y(i32=0), fNC(i32=0), fWide(i32=1)
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(&20u32.to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes());
+    buf.extend_from_slice(&1i32.to_le_bytes());
+    for p in paths {
+        for u in p.encode_utf16() {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf
+}
+
+/// Copies or cuts (`cut = true`) one or more files to the OS clipboard (`CF_HDROP` +
+/// `Preferred DropEffect` on Windows) so the user can paste them into Explorer/apps.
+pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf], cut: bool) -> bool {
+    let existing: Vec<&std::path::PathBuf> = paths.iter().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
+        return false;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cut;
+        let text = existing
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            return cb.set_text(text).is_ok();
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const CF_HDROP: u32 = 15;
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        const GMEM_ZEROINIT: u32 = 0x0040;
+        const DROPEFFECT_COPY: u32 = 1;
+        const DROPEFFECT_MOVE: u32 = 2;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn OpenClipboard(hWndNewOwner: isize) -> i32;
+            fn EmptyClipboard() -> i32;
+            fn SetClipboardData(uFormat: u32, hMem: *mut c_void) -> *mut c_void;
+            fn CloseClipboard() -> i32;
+            fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut c_void;
+            fn GlobalLock(hMem: *mut c_void) -> *mut u8;
+            fn GlobalUnlock(hMem: *mut c_void) -> i32;
+            fn GlobalFree(hMem: *mut c_void) -> *mut c_void;
+        }
+
+        let norm_paths: Vec<String> = existing
+            .iter()
+            .map(|p| normalize_drag_path_for_shell(p))
+            .collect();
+        let hdrop_bytes = build_cf_hdrop_payload(&norm_paths);
+        let effect_bytes: [u8; 4] = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY }.to_le_bytes();
+
+        unsafe fn alloc_global_bytes(
+            data: &[u8],
+            alloc_fn: unsafe extern "system" fn(u32, usize) -> *mut c_void,
+            lock_fn: unsafe extern "system" fn(*mut c_void) -> *mut u8,
+            unlock_fn: unsafe extern "system" fn(*mut c_void) -> i32,
+        ) -> *mut c_void {
+            unsafe {
+                let h = alloc_fn(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len());
+                if h.is_null() {
+                    return std::ptr::null_mut();
+                }
+                let ptr = lock_fn(h);
+                if ptr.is_null() {
+                    return std::ptr::null_mut();
+                }
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                unlock_fn(h);
+                h
+            }
+        }
+
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return false;
+            }
+            let _ = EmptyClipboard();
+
+            let h_drop = alloc_global_bytes(&hdrop_bytes, GlobalAlloc, GlobalLock, GlobalUnlock);
+            if h_drop.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            if SetClipboardData(CF_HDROP, h_drop).is_null() {
+                GlobalFree(h_drop);
+                CloseClipboard();
+                return false;
+            }
+
+            let fmt_name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
+            let fmt_id = RegisterClipboardFormatW(fmt_name.as_ptr());
+            if fmt_id != 0 {
+                let h_eff = alloc_global_bytes(&effect_bytes, GlobalAlloc, GlobalLock, GlobalUnlock);
+                if !h_eff.is_null() && SetClipboardData(fmt_id, h_eff).is_null() {
+                    GlobalFree(h_eff);
+                }
+            }
+
+            CloseClipboard();
+            true
+        }
     }
 }
 
@@ -1103,5 +1246,13 @@ mod tests {
         assert!(!is_printable_file(std::path::Path::new("video.mp4")));
         assert!(!is_printable_file(std::path::Path::new("arquivo.zip")));
         assert!(!is_printable_file(std::path::Path::new("setup.exe")));
+    }
+
+    #[test]
+    fn cf_hdrop_payload_has_valid_header_and_double_nul_terminator() {
+        let payload = build_cf_hdrop_payload(&[r"C:\Temp\a.txt".into(), r"C:\Temp\b.txt".into()]);
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 20);
+        assert_eq!(i32::from_le_bytes(payload[16..20].try_into().unwrap()), 1); // fWide = 1
+        assert!(payload.ends_with(&[0, 0, 0, 0])); // double NUL UTF-16
     }
 }

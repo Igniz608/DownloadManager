@@ -3,9 +3,9 @@
                    "vortexdl@igniz608.dev":  {
                                                  "updates":  [
                                                                  {
-                                                                     "version":  "1.0.1",
+                                                                     "version":  "1.0.2",
                                                                      "update_link":  "https://raw.githubusercontent.com/Igniz608/DownloadManager/main/installer/vortexdl-firefox.xpi",
-                                                                     "update_hash":  "sha256:bb4c2c4e3b3b02f8cbe97fde5037b0a489f07e601dcf138896789cea3d863184",
+                                                                     "update_hash":  "sha256:c7cf3783b565f8673422d5f6b85152572306c18917b28c7fe6a75380b01d6c30",
                                                                      "applications":  {
                                                                                           "gecko":  {
                                                                                                         "strict_min_version":  "140.0"

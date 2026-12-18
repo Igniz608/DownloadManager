@@ -1607,9 +1607,8 @@ pub fn silicone_dropdown<R>(
         .width(cached_w)
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            let scroll_res = ScrollArea::both()
+            let scroll_res = ScrollArea::vertical()
                 .max_height(260.0)
-                .max_width(424.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.add_space(4.0);

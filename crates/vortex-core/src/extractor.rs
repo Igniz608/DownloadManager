@@ -186,7 +186,7 @@ pub fn detect_default_extractors(existing: &[ExtractorProfile]) -> Vec<Extractor
         let win_tar = find_windows_tar();
         profiles.push(ExtractorProfile {
             id: "windows_native".into(),
-            name: "Windows Nativo (tar.exe / PowerShell)".into(),
+            name: "Windows Nativo".into(),
             kind: ExtractorKind::WindowsNative,
             executable: win_tar.clone().unwrap_or_else(|| "tar.exe".into()),
             args_template: "-xf \"{archive}\" -C \"{dest}\"".into(),
@@ -242,7 +242,7 @@ pub fn detect_default_extractors(existing: &[ExtractorProfile]) -> Vec<Extractor
         let unzip_path = find_in_path("unzip");
         profiles.push(ExtractorProfile {
             id: "windows_native".into(),
-            name: "Sistema Nativo (tar / unzip)".into(),
+            name: "Sistema Nativo".into(),
             kind: ExtractorKind::WindowsNative,
             executable: tar_path.clone().unwrap_or_else(|| "tar".into()),
             args_template: "-xf \"{archive}\" -C \"{dest}\"".into(),

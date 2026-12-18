@@ -5799,7 +5799,7 @@ impl VortexApp {
                                     if crate::silicone::silicone_dropdown_item(
                                         ui,
                                         &pal,
-                                        "Automático (Prioridade: NanaZip > 7-Zip > WinRAR > PeaZip > Windows)",
+                                        "Auto (Melhor)",
                                         settings.default_extractor_id == "auto",
                                     )
                                     .clicked()
@@ -5827,7 +5827,7 @@ impl VortexApp {
                                 .selected_text(cur_label)
                                 .show_ui(ui, |ui| {
                                     changed |= ui
-                                        .selectable_value(&mut settings.default_extractor_id, "auto".into(), "Automático (Prioridade: NanaZip > 7-Zip > WinRAR > PeaZip > Windows)")
+                                        .selectable_value(&mut settings.default_extractor_id, "auto".into(), "Auto (Melhor)")
                                         .changed();
                                     for (id, name) in names {
                                         changed |= ui

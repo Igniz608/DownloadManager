@@ -334,7 +334,7 @@ impl ExtractorKind {
             Self::SevenZip => "7-Zip",
             Self::WinRar => "WinRAR",
             Self::PeaZip => "PeaZip",
-            Self::WindowsNative => "Windows Nativo (tar / Shell)",
+            Self::WindowsNative => "Windows Nativo",
             Self::CustomPlugin => "Plugin Customizado",
         }
     }

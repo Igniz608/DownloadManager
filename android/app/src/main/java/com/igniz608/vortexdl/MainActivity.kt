@@ -662,49 +662,122 @@ fun VortexAndroidApp(
     }
 
     if (compressTargets.isNotEmpty()) {
-        var chosenLevel by remember { mutableStateOf(AndroidCompressionLevel.LEVEL_2_BALANCED) }
+        var chosenPreset by remember { mutableStateOf(SocialPreset.WHATSAPP) }
+        var sliderRatio by remember { mutableFloatStateOf(0.55f) }
         var chosenCodec by remember { mutableStateOf(AndroidCompressionCodec.H264) }
+        var probedDurationSecs by remember(compressTargets) { mutableStateOf<Double?>(null) }
+
+        val totalOriginalBytes = remember(compressTargets) { compressTargets.sumOf { it.length() } }
+        val firstFile = compressTargets.first()
+
+        LaunchedEffect(firstFile) {
+            if (compressTargets.size == 1) {
+                probedDurationSecs = VideoCompressor.probeDurationSecs(context, firstFile)
+            }
+        }
+
+        val plan = remember(totalOriginalBytes, probedDurationSecs, chosenPreset, sliderRatio, chosenCodec) {
+            VideoCompressor.estimatePlan(totalOriginalBytes, probedDurationSecs, chosenPreset, sliderRatio, chosenCodec)
+        }
+        val savedPct = if (totalOriginalBytes > 0L) {
+            (((totalOriginalBytes - plan.estimatedBytes).toDouble() / totalOriginalBytes.toDouble()) * 100.0).toInt().coerceAtLeast(0)
+        } else 0
+
         AlertDialog(
             onDismissRequest = { compressTargets = emptyList() },
             title = { Text(strings.compress) },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = if (compressTargets.size == 1) compressTargets.first().name
+                        text = if (compressTargets.size == 1) firstFile.name
                         else "${compressTargets.size} vídeo(s)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text("Nível de compressão", style = MaterialTheme.typography.labelLarge)
-                    AndroidCompressionLevel.entries.forEach { lvl ->
-                        Row(
+
+                    // Estimated final size summary card
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .combinedClickable(onClick = { chosenLevel = lvl }),
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            RadioButton(selected = chosenLevel == lvl, onClick = { chosenLevel = lvl })
-                            Column {
-                                Text(lvl.labelPt, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                Text(lvl.descPt, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                text = "Tamanho estimado",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "${formatBytes(totalOriginalBytes)} → ~${formatBytes(plan.estimatedBytes)} (-$savedPct%)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            val presetCap = chosenPreset.maxBytes
+                            val capNote = when {
+                                presetCap != null && totalOriginalBytes <= presetCap ->
+                                    "Já cabe no limite do ${chosenPreset.label} • mantendo máxima nitidez"
+                                plan.targetVideoKbps != null ->
+                                    "Bitrate alvo: ~${plan.targetVideoKbps} kbps • ${plan.codec.ffmpegCodec}"
+                                else ->
+                                    "CRF ${plan.crf} • ${plan.codec.ffmpegCodec}"
+                            }
+                            Text(
+                                text = capNote,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Text("Preset / Rede social", style = MaterialTheme.typography.labelLarge)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        SocialPreset.entries.forEach { preset ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .combinedClickable(onClick = { chosenPreset = preset }),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = chosenPreset == preset, onClick = { chosenPreset = preset })
+                                Column {
+                                    Text(preset.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                    Text(preset.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
                     }
-                    Text("Codec", style = MaterialTheme.typography.labelLarge)
-                    AndroidCompressionCodec.entries.forEach { cdc ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .combinedClickable(onClick = { chosenCodec = cdc }),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(selected = chosenCodec == cdc, onClick = { chosenCodec = cdc })
-                            Text(cdc.label, style = MaterialTheme.typography.bodySmall)
+
+                    if (chosenPreset == SocialPreset.CUSTOM) {
+                        Text(
+                            text = "Tamanho alvo: ${(sliderRatio * 100).toInt()}% do original",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Slider(
+                            value = sliderRatio,
+                            onValueChange = { sliderRatio = it },
+                            valueRange = 0.15f..0.95f
+                        )
+                        Text("Codec", style = MaterialTheme.typography.labelLarge)
+                        AndroidCompressionCodec.entries.forEach { cdc ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .combinedClickable(onClick = { chosenCodec = cdc }),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = chosenCodec == cdc, onClick = { chosenCodec = cdc })
+                                Text(cdc.label, style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     }
                 }
@@ -713,7 +786,7 @@ fun VortexAndroidApp(
                 Button(
                     onClick = {
                         DownloadForegroundService.ensureStarted(context)
-                        VideoCompressor.compressVideos(context, compressTargets, chosenLevel, chosenCodec)
+                        VideoCompressor.compressVideos(context, compressTargets, chosenPreset, sliderRatio, chosenCodec)
                         selectedIds = emptySet()
                         compressTargets = emptyList()
                     }

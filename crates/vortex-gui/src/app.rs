@@ -8014,6 +8014,9 @@ impl VortexApp {
                     .id_salt("video_compress_modal_scroll")
                     .max_height(modal_max_h)
                     .show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
 
                 let modal_ui_style = crate::glass::active_ui_style(ui.ctx());
                 if snap.media_tools.ffmpeg_path.is_none() {
@@ -8043,16 +8046,17 @@ impl VortexApp {
 
                 centered_wrap_row(ui, 10.0, 8.0, |ui| {
                     ui.label("Vídeo:");
+                    let input_w = (ui.available_width() - 210.0).clamp(180.0, 310.0);
                     styled_text_edit(
                         ui,
                         "compress_src_path",
                         &mut self.compress_source_path,
                         "Selecione um arquivo .mp4, .mkv, .mov, .webm...",
-                        325.0,
+                        input_w,
                         false,
                         theme,
                     );
-                    if styled_button(ui, "Procurar...", theme).clicked() {
+                    if styled_button(ui, "Procurar", theme).clicked() {
                         if let Some(p) = rfd::FileDialog::new()
                             .add_filter(
                                 "Vídeos",
@@ -8415,6 +8419,7 @@ impl VortexApp {
                         }
                     });
                 }
+                });
                 });
             });
 

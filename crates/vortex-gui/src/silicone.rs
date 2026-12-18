@@ -1591,6 +1591,11 @@ pub fn silicone_dropdown<R>(
     }
 
     let popup_id = ui.make_persistent_id(id_salt).with("silicone_popup");
+    let cached_w = ui
+        .data(|d| d.get_temp::<f32>(popup_id))
+        .unwrap_or(desired_w)
+        .max(desired_w)
+        .clamp(176.0, 440.0);
     egui::Popup::menu(&resp)
         .id(popup_id)
         .frame(silicone_panel_frame_for_style(
@@ -1599,19 +1604,26 @@ pub fn silicone_dropdown<R>(
             Margin::same(8),
         ))
         .gap(6.0)
-        .width(desired_w.max(176.0))
+        .width(cached_w)
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            ScrollArea::vertical()
+            let scroll_res = ScrollArea::both()
                 .max_height(260.0)
+                .max_width(424.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.add_space(4.0);
                     let res = add_contents(ui);
                     ui.add_space(10.0);
-                    res
-                })
-                .inner
+                    let measured = ui.min_rect().width().clamp(176.0, 440.0);
+                    (res, measured)
+                });
+            let (res, measured) = scroll_res.inner;
+            if (measured - cached_w).abs() > 1.0 {
+                ui.data_mut(|d| d.insert_temp(popup_id, measured));
+                ui.ctx().request_repaint();
+            }
+            res
         })
         .map(|ir| ir.inner)
 }
@@ -1623,13 +1635,22 @@ pub fn silicone_dropdown_item(
     label: &str,
     selected: bool,
 ) -> Response {
-    let w = ui.available_width().max(120.0);
+    let font = FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), pal.text_primary);
+    let text_w = galley.size().x + 26.0;
+    let w = ui.available_width().max(text_w).max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
         let cr = CornerRadius::same(14);
+        let text_clip = Rect::from_min_max(
+            Pos2::new(rect.min.x + 8.0, rect.min.y),
+            Pos2::new((rect.max.x - 8.0).max(rect.min.x + 12.0), rect.max.y),
+        );
         if selected {
             paint_silicone_piece(
                 ui.painter(),
@@ -1641,11 +1662,11 @@ pub fn silicone_dropdown_item(
                 pressed,
                 false,
             );
-            ui.painter().text(
+            ui.painter().with_clip_rect(text_clip).text(
                 Pos2::new(rect.min.x + 12.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(12.5),
+                font,
                 pal.contrast_ink(pal.accent),
             );
         } else {
@@ -1656,11 +1677,11 @@ pub fn silicone_dropdown_item(
                     mix(pal.surface_elevated, pal.recessed, 0.55),
                 );
             }
-            ui.painter().text(
+            ui.painter().with_clip_rect(text_clip).text(
                 Pos2::new(rect.min.x + 12.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(12.5),
+                font,
                 pal.text_primary,
             );
         }

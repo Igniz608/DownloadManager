@@ -9,6 +9,11 @@ static STATE_SAVE_LOCK: Mutex<()> = Mutex::new(());
 static SETTINGS_SAVE_LOCK: Mutex<()> = Mutex::new(());
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static LAST_SETTINGS_IO_DIAG: Mutex<Option<SettingsIoDiag>> = Mutex::new(None);
+static APP_DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_app_data_dir_override(dir: PathBuf) {
+    let _ = APP_DATA_DIR_OVERRIDE.set(dir);
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SettingsIoDiag {
@@ -104,6 +109,9 @@ pub fn resolve_app_data_dir(portable_root: Option<&Path>, fallback_base: &Path) 
 }
 
 pub fn app_data_dir() -> PathBuf {
+    if let Some(dir) = APP_DATA_DIR_OVERRIDE.get() {
+        return dir.clone();
+    }
     let fallback_base = dirs::data_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
